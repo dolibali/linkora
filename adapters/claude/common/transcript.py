@@ -1,0 +1,161 @@
+"""Correlate one Code turn without exposing tool output or other conversations."""
+import hashlib
+import json
+import re
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def checkpoint(path):
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_size]
+
+
+class Reply:
+    """Read a plain peer task, a composer submission, or a legacy marked turn."""
+    def __init__(self, sid, marker, draft=False, expected=None, peer_digest=None):
+        self.expected = expected
+        self.peer_digest = peer_digest
+        self.tool_calls = 0
+        self.draft = draft
+        self.failure = None
+        self.sid, self.marker = sid, marker
+        self.started = False
+        self.seen = set()
+        self.parts = {}
+        self.final = None
+        self.stopped = False
+
+    def feed(self, j):
+        if j.get("isSidechain") or j.get("type") not in ("user", "assistant", "system"):
+            return
+        require(j.get("sessionId") == self.sid and j.get("entrypoint") == "claude-desktop",
+                "session_changed")
+        uid = j.get("uuid")
+        if not uid or uid in self.seen:
+            return
+        self.seen.add(uid)
+        msg = j.get("message", {})
+        c = msg.get("content", "")
+        if j["type"] == "user":
+            if isinstance(c, list) and any(b.get("type") == "tool_result" for b in c):
+                return
+            if self.peer_digest and not self.started:
+                # Desktop tags inbox tasks as both isMeta and turnOrigin=peer.
+                if j.get("turnOrigin") == "peer":
+                    require(peer_matches(c, self.peer_digest), "peer_identity_mismatch")
+                    self.started = True
+                elif not j.get("isMeta") and not local_setting(j, user_text(c)):
+                    raise ValueError("interleaved_turn")
+            elif self.expected and not self.started and not j.get("isMeta"):
+                text = first_prompt(c)
+                # Desktop flushes local /model and /effort records just before
+                # the next prompt, even if the selection happened earlier.
+                if local_setting(j, text):
+                    return
+                require(j.get("turnOrigin") in (None, "human", "user")
+                        and hashlib.sha256(text.encode()).hexdigest() == self.expected,
+                        "composer_identity_mismatch")
+                self.started = True
+            elif self.draft and not self.started and not j.get("isMeta"):
+                require(first_prompt(c).startswith(self.marker + " "), "draft_marker_mismatch")
+                self.started = True
+            elif not self.expected and not self.peer_digest and j.get("turnOrigin") == "peer" and isinstance(c, str) and self.marker in c:
+                require(not self.started, "duplicate_prompt")
+                self.started = True
+            elif self.started and (not j.get("isMeta") or j.get("turnOrigin") == "peer"):
+                raise ValueError("interleaved_turn")
+            return
+        if not self.started:
+            return
+        if j["type"] == "system":
+            if j.get("subtype") == "stop_hook_summary" and not j.get("preventedContinuation"):
+                self.stopped = True
+            return
+        self.stopped = False
+        if j.get("isApiErrorMessage") or j.get("error") in ("rate_limit", "rate_limit_error"):
+            self.failure = "claude_api_error"
+            detail = str(j.get("error", "")) + " " + str(c)[:512].lower()
+            if any(t in detail for t in ("rate_limit", "usage limit", "hit your limit", "rate limit", "额度用完")):
+                self.failure = "claude_usage_limit"
+            return
+        if isinstance(c, list):
+            self.tool_calls += sum(b.get("type") == "tool_use" for b in c)
+        mid = msg.get("id")
+        if not mid:
+            return
+        blocks = [c] if isinstance(c, str) else [b["text"] for b in c if b.get("type") == "text"]
+        self.parts.setdefault(mid, []).extend(blocks)
+        self.final = mid if msg.get("stop_reason") == "end_turn" else None
+
+    def answer(self):
+        if self.final and self.stopped:
+            return "\n".join(self.parts[self.final]).strip()
+
+
+def peer_matches(content, digest):
+    # Match the entire payload, never just a substring in a quoted task.
+    if not isinstance(content, str):
+        return False
+    if hashlib.sha256(content.encode()).hexdigest() == digest:
+        return True
+    header = "Another Claude session sent a message:\n"
+    body, boundary, _ = content.rpartition("\n\nThis came from another Claude session")
+    return bool(boundary and body.startswith(header)
+                and hashlib.sha256(body[len(header):].encode()).hexdigest() == digest)
+
+
+def user_text(content):
+    if isinstance(content, str):
+        return content
+    return "".join(b["text"] for b in content if b.get("type") == "text")
+
+
+def local_setting(row, text):
+    return not row.get("turnOrigin") and text.startswith((
+        "<command-name>/model</command-name>", "<command-name>/effort</command-name>", "<local-command-stdout>"))
+
+
+def first_prompt(content):
+    # No-folder sessions can prepend one separate desktop reminder to the first
+    # message. Do not remove inline text or arbitrary extra content blocks.
+    if isinstance(content, list) and len(content) == 2 and all(b.get("type") == "text" for b in content):
+        note = content[0].get("text", "")
+        if (note.startswith("<system-reminder>\nThe user started this session without choosing a project folder,")
+                and note.endswith("\n</system-reminder>\n\n") and note.count("</system-reminder>") == 1):
+            content = content[1]["text"]
+
+    # Desktop may serialize the entire deep-link composer as one paste. Only
+    # unwrap a complete pair with the same ID. The payload still has to match
+    # the exact first-message digest, including punctuation and whitespace.
+    text = user_text(content)
+    if text.startswith('\n\n<pasted_content id="'):
+        wrapped = re.fullmatch(r'\n\n<pasted_content id="([a-f0-9]{4,32})">\n(.*)\n</pasted_content id="\1">\n',
+                               text, re.DOTALL)
+        if wrapped:
+            return wrapped[2]
+    return text
+
+
+def bind_draft(path, sid, digest, cwd):
+    # The caller explicitly supplies one session ID. Never scan other chats for the marker.
+    with path.open("rb") as f:
+        for line in f:
+            if not line.endswith(b"\n"):
+                break
+            row = json.loads(line)
+            if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+                continue
+            content = first_prompt(row["message"]["content"])
+            if local_setting(row, content):
+                continue
+            require(row.get("sessionId") == sid and row.get("entrypoint") == "claude-desktop"
+                    and row.get("turnOrigin") in (None, "human", "user")
+                    and (not cwd or row.get("cwd") == cwd)
+                    and hashlib.sha256(content.encode()).hexdigest() == digest,
+                    "draft_identity_mismatch")
+            return {"cursor": checkpoint(path)[:2] + [0, {"composer": digest}]}
+    raise ValueError("draft_not_sent_yet")

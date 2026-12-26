@@ -1,0 +1,145 @@
+"""Public MCP contract. Routing is restricted to the destinations of this process."""
+from functools import lru_cache
+
+from adapters.registry import ADAPTERS, TARGETS, tagged
+from core.errors import LaunchIssue
+
+STR = {"type": "string"}
+BOOL = {"type": "boolean"}
+RID = {**STR, "pattern": "^[A-Za-z0-9_-]{6,48}$"}
+PAGE = {"wait": {"type": "integer", "minimum": 0, "maximum": 600, "default": 30},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 16000, "default": 2400}}
+SEND = {"message": {**STR, "description": "State the task, scope, and expected result directly. Skip introductions and routing details."},
+        "request_id": RID, "model": STR, "effort": STR, **PAGE}
+
+
+def peers(allowed):
+    return (allowed,) if isinstance(allowed, str) else tuple(allowed)
+
+
+def instructions(allowed):
+    return ("Use these tools when asked to message, ask, or delegate work to another agent app. "
+            "Prefer them over same-app messaging for external targets: "
+            + ", ".join(peers(allowed)) + ". Ask if the destination is ambiguous.")
+
+
+@lru_cache(maxsize=16)
+def tools(allowed):
+    names = peers(allowed)
+    adapters = [TARGETS[name] for name in names]
+    entries = []
+
+    def add(name, description, fields, required=(), read=False):
+        if name != "list_agents":
+            fields = {"target": {**STR, "enum": list(names)}, **fields}
+            if len(names) > 1:
+                required = ("target", *required)
+        entry = {"name": name, "description": description, "inputSchema": {
+            "type": "object", "properties": fields, "required": list(required), "additionalProperties": False}}
+        if read:
+            entry["annotations"] = {"readOnlyHint": True}
+        entries.append(entry)
+
+    add("list_agents", "Find available agents and capabilities. Set probe for status.", {"probe": BOOL}, read=True)
+    add("list_models", "List models and reasoning levels. May open a menu.", {})
+    opts = {"query": STR}
+    if any(a.can_wake for a in adapters):
+        opts["wake"] = BOOL
+    add("list_sessions", "Find a session in another agent app by title or UUID. Includes pending requests.", opts)
+    send = {**SEND, "notify": {**BOOL, "description":
+            "Notify this session once on reply. Defaults wait to 0."}}
+    required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
+    add("create_session", "Start a new session in another agent app with one task. Unique request_id, absolute cwd, optional worktree.",
+        {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
+    add("send_message", "Send a message, question, or task to another agent app's existing session. Use list_sessions if UUID unknown. No approvals or refused tasks.",
+        {"sid": STR, **send}, ("sid", "message"))
+    add("get_result", "Read by request_id. Page with offset=next_offset. Check task success separately.",
+        {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}},
+        ("request_id",), read=True)
+    return entries
+
+
+def route(allowed, name, args):
+    names = peers(allowed)
+    if not isinstance(args, dict):
+        raise ValueError("invalid_tool_or_arguments")
+    if name == "list_agents":
+        return None
+    target = args.get("target", names[0] if len(names) == 1 else None)
+    if target not in names:
+        raise ValueError("target_required" if target is None else "target_not_enabled")
+    return target
+
+
+def invoke(allowed, name, args):
+    return dispatch(allowed, route(allowed, name, args), name, args)
+
+
+def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
+    schema = next((t["inputSchema"] for t in tools(allowed) if t["name"] == name), None)
+    if not schema or args.keys() - schema["properties"].keys():
+        raise ValueError("invalid_tool_or_arguments")
+    if not args.keys() >= set(schema["required"]):
+        raise ValueError("missing_arguments")
+    for key, value in args.items():
+        field = schema["properties"][key]
+        if type(value) is not {"string": str, "integer": int, "boolean": bool}[field["type"]]:
+            raise ValueError("invalid_argument_type")
+        if "minimum" in field and not field["minimum"] <= value <= field["maximum"]:
+            raise ValueError("invalid_limits")
+    if name == "list_agents":
+        rows = []
+        for key in peers(allowed):
+            cls = ADAPTERS[key]
+            row = {"name": cls.label, "capabilities": cls.capabilities, "cwd_required": TARGETS[key].requires_cwd}
+            if args.get("probe"):
+                try:
+                    row["state"] = cls.probe()
+                    if "effort" in cls.capabilities and row["state"] not in ("not_installed", "unavailable"):
+                        from adapters.gui import accessibility
+                        row["accessibility"] = accessibility(key)
+                except LaunchIssue as exc:
+                    row.update(state="unavailable", reason=str(exc), action=exc.action)
+                except (OSError, RuntimeError, ValueError):
+                    row["state"] = "unavailable"
+            rows.append(tagged(key, row))
+        return {"agents": rows}
+    opts = {k: v for k, v in args.items() if k != "target"}
+    if name == "list_models":
+        with ADAPTERS[agent]() as client:
+            return client.list_models()
+    if name == "list_sessions":
+        from core.store import pending
+        from core.bridge import sessions
+        return {**sessions(agent, history=True, **opts), "pending": pending(agent)}
+    if opts.pop("notify", False):
+        from core.completion import check_origin, start_detached, watch
+        origin = check_origin(agent, origin, name, opts.get("request_id"), caller)
+        opts.setdefault("wait", 0)
+        if name == "create_session" and getattr(ADAPTERS[agent], "owns_first_turn", False):
+            return start_detached(agent, origin, opts)
+        result = deliver(agent, name, opts)
+        return watch(origin, result)
+    return deliver(agent, name, opts)
+
+
+def deliver(agent, name, opts):
+    from core.bridge import request
+    if name == "create_session":
+        from core.session import create_session
+        wait = opts.pop("wait", 0)
+        limit = opts.pop("limit", 2400)
+        data = create_session(agent, **opts)
+        if wait and data.get("sid") and data["status"] in ("pending", "running", "done"):
+            try:
+                reply = request(agent, request_id=data["request_id"], wait=wait, limit=limit)
+            except Exception:
+                reply = {"status": "unknown", "reason": "read_unconfirmed",
+                         "action": "Check get_result. Do not resend."}
+            if reply["status"] == "done":
+                data.pop("action", None)
+            return {**data, **reply}
+        return data
+    if name in ("send_message", "get_result"):
+        return request(agent, **opts)
+    raise ValueError("invalid_tool")

@@ -1,0 +1,28 @@
+# Local sessions, desktop helper binaries, worktrees and build outputs
+.state/
+dist/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store
+*.log
+*.db
+*.db-*
+*.sqlite*
+.env
+.env.*
+.mcp.json
+.codex/
+.claude/
+
+# Local compatibility entries for MCP processes started before the adapter split
+/bridge.py
+/completion.py
+/new_session.py
+/workspace.py
+/adapters/guest.py
+/adapters/desktop.py
+/adapters/claude_manager/
+/adapters/controls.swift
+/adapters/codex/codexSettings.swift

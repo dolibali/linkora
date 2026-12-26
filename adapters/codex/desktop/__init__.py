@@ -1,0 +1,148 @@
+"""Codex desktop lifecycle and settings."""
+from pathlib import Path
+import subprocess
+import time
+import threading
+
+from urllib.parse import urlencode, quote
+
+from core.errors import LaunchIssue
+from platforms.apps import command, installation
+from platforms.macos.process import ensure_app, open_app, running
+from ..common.app_server import AppServer
+
+def desktop():
+    return installation("codex")
+
+
+def draft(message="", cwd=None):
+    args = {}
+    if cwd:
+        args["path"] = cwd
+    if message:
+        args["prompt"] = message
+    url = "codex://threads/new" + ("?" + urlencode(args, quote_via=quote) if args else "")
+    open_app(desktop().path, url)
+    return {"status": "open_requested", "delivery": "not_sent",
+            "action": "Verify the new workspace in ChatGPT before sending."}
+
+
+class Codex(AppServer):
+    label = "Codex in ChatGPT Desktop"
+    capabilities = ("history", "models", "effort", "worktree")
+    start_prefix = "start:"
+    owns_first_turn = True
+    slots = threading.BoundedSemaphore(4)
+    wire_limit = None
+    rejected_before_send = frozenset()
+
+    @staticmethod
+    def cli():
+        def bundled():
+            resources = Path(desktop().path) / "Contents/Resources"
+            return (resources / "codex-cli/CodexCLI.app/Contents/MacOS/codex", resources / "codex")
+        return command("codex", "LINKORA_CODEX", bundled, prefer_bundle=True)
+
+    @staticmethod
+    def probe():
+        try:
+            return "running" if running(desktop().executable) else "stopped"
+        except LaunchIssue as exc:
+            return "not_installed" if str(exc) == "app_missing" else "unavailable"
+
+    def list_models(self):
+        return {"models": self.models()}
+
+    def start(self, ticket, stack, meta, marker, text, model, effort):
+        app = desktop()
+        cold = ensure_app("chatgpt", app.path, app.binary)
+        meta.update(self.create(meta["cwd"], model, effort))
+        sid = meta["sid"]
+        complete = ticket.arm(sid=sid)
+        turn = self.first_turn(sid, text)
+        owner = stack.pop_all()
+
+        def finish():
+            status = "unknown"
+            try:
+                with owner:
+                    status = self.finish(sid, turn, marker)
+            except Exception:
+                pass  # Keep an uncertain turn recoverable by request ID.
+            finally:
+                complete(turn, status)
+
+        try:
+            threading.Thread(target=finish, daemon=True, name="linkora-first-turn").start()
+        except Exception:
+            owner.close()
+            raise
+        link = f"codex://threads/{sid}"
+        if cold:
+            # Display the new thread only when we started the app. The first turn
+            # is already in flight. A failed deep link must never resubmit it.
+            try:
+                open_app(app.path, link)
+            except LaunchIssue:
+                meta["display"] = "open_link_manually"
+        return {"turn": turn, "status": "pending", "delivery": "accepted", "link": link}
+
+    def configure(self, stack, sid, cursor, model, effort):
+        from adapters.gui import configure, desktop_operation
+
+        def matches():
+            return (self.observed.get("id") == sid and
+                    (model is None or model == self.observed.get("model")) and
+                    (effort is None or effort == self.observed.get("reasoningEffort")))
+
+        # prepare() has already read this exact thread. No desktop or AX required
+        # to keep an existing setting, even if the caller specifies it explicitly.
+        if matches():
+            return "app_server"
+        stack.enter_context(desktop_operation())
+        via = configure("codex", self, sid, cursor, model, effort)
+        # configure() re-read the UUID and last turn. Check persisted settings
+        # as well: a desktop click alone cannot confirm the queued turn's model.
+        if self.observed and not matches():
+            raise LaunchIssue("settings", "codex_settings_mismatch", "Check the thread settings before sending.")
+        return via
+
+    origin_keys = ("threadId",)
+
+    @classmethod
+    def notification_origin(cls, meta, name, request_id):
+        from uuid import UUID
+        sid = meta["threadId"]
+        if not isinstance(sid, str) or str(UUID(sid)) != sid:
+            raise ValueError("notify_requires_codex_thread")
+        with cls() as client:
+            client.check_thread(sid)
+        return sid
+
+    def notify(self, sid, marker, notice):
+        self.check_thread(sid)
+        rows = self.turns(sid)["data"]
+        self.ack_only = True
+        reply = self.exchange(sid, marker, rows[0]["id"] if rows else "", notice, 12)
+        return "delivered" if reply.get("turn") else "queued"
+
+    def arm_queue_wake(self):
+        self.wake_at = time.monotonic() + 3
+
+    def prepare(self, sid):
+        self.observed = self.check_thread(sid)
+        rows = self.turns(sid)["data"]
+        if rows and rows[0]["status"] == "inProgress":
+            raise ValueError("busy")
+        app = desktop()
+        ensure_app("chatgpt", app.path, app.binary, f"codex://threads/{sid}")
+        return rows[0]["id"] if rows else ""
+
+    def wake_queued(self, sid):
+        # The accepted message stays in the queue. A background deep link
+        # has no prompt, sends no input and needs no system-wide idle probe.
+        self.wake_at = None
+        try:
+            open_app(desktop().path, f"codex://threads/{sid}")
+        except (OSError, subprocess.SubprocessError, LaunchIssue):
+            pass  # Queue acceptance stands. Never retry the message.

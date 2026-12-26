@@ -1,0 +1,56 @@
+"""Process-shared local request ledger. No message bodies."""
+from contextlib import closing
+from pathlib import Path
+import json
+import sqlite3
+import time
+
+from adapters.registry import ledger
+
+STATE = Path(__file__).resolve().parents[1] / ".state"
+
+
+def database():
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    db = sqlite3.connect(STATE / "requests.db", isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS tickets (
+        id TEXT PRIMARY KEY, agent TEXT, sid TEXT, digest TEXT, cursor TEXT,
+        state TEXT, created INTEGER DEFAULT (unixepoch()))""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_active ON tickets(agent, sid)
+                  WHERE state IN ('pending','running','unknown')""")
+    db.execute("""CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY, origin TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)""")
+    return db
+
+
+def reserve(db, agent, sid, rid, digest, cur):
+    try:
+        db.execute("INSERT INTO tickets(id,agent,sid,digest,cursor,state) VALUES(?,?,?,?,?,'pending')",
+                   (rid, ledger(agent), sid, digest, json.dumps(cur)))
+    except sqlite3.IntegrityError:
+        raise ValueError("request_or_session_busy") from None
+
+
+def notification(db, request_id):
+    row = db.execute("SELECT state,expires FROM notifications WHERE id=?", (request_id,)).fetchone()
+    if not row:
+        return {}
+    stale = row["state"] in ("watching", "sending") and time.time() > row["expires"] + 60
+    return {"notification": "unconfirmed" if stale else row["state"]}
+
+
+def pending(agent):
+    with closing(database()) as db:
+        return [dict(row) for row in db.execute(
+            "SELECT id AS request_id, sid, state FROM tickets WHERE agent=? "
+            "AND state IN ('starting','needs_ui','pending','running','unknown') ORDER BY created DESC LIMIT 12", (ledger(agent),))]
+
+
+def abandon(agent, request_id):
+    with closing(database()) as db:
+        n = db.execute("UPDATE tickets SET state='abandoned' WHERE agent=? AND id=? "
+                       "AND state IN ('starting','needs_ui','pending','running','unknown')", (ledger(agent), request_id)).rowcount
+        if n:
+            db.execute("UPDATE notifications SET state='cancelled' WHERE id=? AND state='watching'", (request_id,))
+        return {"released": bool(n)}

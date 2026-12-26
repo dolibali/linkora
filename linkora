@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Linkora: local desktop session messaging."""
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+os.umask(0o077)
+from adapters import ADAPTERS, destinations, tagged
+
+
+def main():
+    # Keep command-line previews, argument parsers and the request DB off the MCP discovery path.
+    if sys.argv[1:2] == ["serve"]:
+        if sys.argv[2:] in (["-h"], ["--help"]):
+            print("linkora serve TARGET [TARGET ...] [--caller SOURCE]  (" + ", ".join(ADAPTERS) + ")")
+            return
+        from mcp.server import serve
+        args = sys.argv[2:]
+        caller = None
+        if len(args) >= 2 and args[-2] == "--caller":
+            caller, = destinations([args[-1]])
+            args = args[:-2]
+        return serve(destinations(args), caller=caller)
+
+    if sys.argv[1:2] == ["_notify"]:
+        from core.completion import worker, start_worker
+        return worker(sys.argv[2]) if len(sys.argv) == 3 else start_worker()
+
+    import argparse
+    from core import __version__
+    from core.errors import LaunchIssue
+    from core.store import abandon, pending
+    from core.bridge import request, sessions
+    from core.preview import DRAFTS, draft
+    cli = argparse.ArgumentParser(description=__doc__, epilog="MCP: linkora serve TARGET [TARGET ...] [--caller SOURCE]")
+    cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = cli.add_subparsers(required=True, dest="command")
+    sub.add_parser("doctor", help="Check local installations without sending").add_argument(
+        "targets", nargs="*", metavar="TARGET")
+    sub.add_parser("setup", help="Print registration instructions only").add_argument(
+        "target", nargs="?", choices=("claude_manager", "claude_desktop"))
+    for op in ("draft", "sessions", "ask", "result", "pending", "abandon"):
+        cmd = sub.add_parser(op)
+        choices = sorted(DRAFTS if op == "draft" else ADAPTERS)
+        cmd.add_argument("agent", choices=choices, help="destination")
+        if op == "draft":
+            cmd.add_argument("message", nargs="?", default="")
+            cmd.add_argument("--cwd")
+            cmd.add_argument("--worktree", action="store_true")
+            cmd.add_argument("--base-branch")
+            cmd.add_argument("--request-id")
+        if op == "sessions":
+            cmd.add_argument("query", nargs="?", default="")
+            cmd.add_argument("--wake", action="store_true", help="Start the configured Claude desktop if needed")
+        if op == "ask":
+            cmd.add_argument("sid", help="destination UUID")
+            cmd.add_argument("message", help="text, or - for stdin")
+            cmd.add_argument("--request-id")
+        if op in ("result", "abandon"):
+            cmd.add_argument("request_id")
+        if op == "result":
+            cmd.add_argument("--sid", help="Claude Code session UUID to bind a tracked new draft")
+            cmd.add_argument("--offset", type=int, default=0)
+        if op in ("ask", "result"):
+            cmd.add_argument("--wait", type=int, default=30)
+            cmd.add_argument("--limit", type=int, default=2400)
+    args = vars(cli.parse_args())
+    op = args.pop("command")
+    if op in ("doctor", "setup"):
+        from core.onboarding import doctor, setup
+        try:
+            if op == "setup":
+                print(setup(**args))
+            else:
+                if any(t not in ADAPTERS for t in args["targets"]):
+                    cli.error("Unknown target. Choose " + ", ".join(ADAPTERS))
+                print(json.dumps(doctor(**args), ensure_ascii=False, indent=2))
+        except LaunchIssue as exc:
+            print(json.dumps(exc.result()), file=sys.stderr)
+            return 2
+        return
+    if args.get("message") == "-":
+        args["message"] = sys.stdin.read(8193)
+    fn = {"draft": draft, "sessions": sessions, "abandon": abandon, "pending": pending}.get(op, request)
+    try:
+        result = fn(**args)
+    except LaunchIssue as e:
+        result = e.result()
+    if isinstance(result, dict):
+        result = tagged(args["agent"], result)
+    print(json.dumps(result, ensure_ascii=False))
+    if isinstance(result, dict) and result.get("status") in (
+            "failed", "unknown", "rejected", "abandoned", "no_text"):
+        return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as e:
+        detail = str(e)[:160] if isinstance(e, (ValueError, RuntimeError)) else type(e).__name__
+        print(json.dumps({"error": detail}), file=sys.stderr)
+        sys.exit(1)

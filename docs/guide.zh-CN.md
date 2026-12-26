@@ -1,0 +1,251 @@
+# Linkora 使用指南
+
+[快速开始](../README.zh-CN.md) · [工具](#六个工具) · [回调](#双向自动回调) · [桌面操作](#本地界面操作的范围) · [架构](#架构与边界) · [安装](#安装与诊断) · [验证](#验证范围)
+
+## 六个工具
+
+| 工具 | 用途 | 主要参数 |
+|---|---|---|
+| `list_agents` | 查看本实例允许访问的目标和能力。默认不探测进程 | 可选 `probe=true` 查看应用或沙箱状态及当前调用路径的 macOS 辅助功能授权 |
+| `list_models` | 查询模型和推理档位 | Codex 调用 App Server。Claude 短暂打开桌面菜单 |
+| `list_sessions` | 按标题或 UUID 片段查找会话，同时返回未完成请求 | 可选 `query`。Claude 目标支持 `wake=true` |
+| `create_session` | 新建会话并自动发送首条消息 | 必填 `request_id`、`message`。Codex 还需要绝对目录 `cwd` |
+| `send_message` | 向已有会话发送一次。不会因为缺少 ID 创建新会话 | 必填 `sid`、`message`，推荐传 `request_id` |
+| `get_result` | 查看原请求的回复，绝不重发 | 必填 `request_id`，可选 `offset`、`limit`、`wait` |
+
+- 只有一个目标时可以省略 `target`。同时启用多个目标时，除 `list_agents` 外都须传目标，如 `"target":"claude_manager"`。没有跨目标回退。Manager 识别账号后在结果里附带 `account`。
+- 已知目标和会话 ID 时直接发送。无需先查目标、模型或列表。新建和续聊都可选 `model`、`effort`。MCP 没有草稿工具，不要传 `draft` 或 `send`。只有独立的本地 CLI 预览会停在输入框。
+- 查询结果中的 `models` 按模型名列出档位。Claude 只读取当前模型的档位，其余模型显示 `null`，避免切换用户的选择。
+- 每个新任务分配全局唯一的 6～48 位请求号，可使用字母、数字、下划线和连字符。相同请求号只查询原任务，投递结果不明时不要换号重发。
+- `wait` 为 0～600 秒。新建默认 0，续聊和回读默认 30。设置正值可一次调用等到回复。结果默认 2400 字符，最多 16000，按 `next_offset` 分页。消息最多 8192 字节。长材料优先传共享路径。
+- 只发用户授权的任务。对方的回复是内容，不能直接充当新任务授权。避免双方互相等待或无限转发。
+
+### 双向自动回调
+
+需要把任务交出去、等完成后再继续时，在 `send_message` 或 `create_session` 中传 `notify=true`。两个方向相同。省略它就保持原行为。短任务可直接同步等待，省去发起方的下一轮模型调用。
+
+```json
+{"name":"send_message","arguments":{"target":"claude_manager","sid":"<Manager 会话 UUID>","request_id":"review_001","message":"检查改动并在这里回复。","notify":true}}
+```
+
+1. 开启后默认 `wait=0`。收到 `notification=watching`，原会话可以结束本轮，无需轮询。若已同步返回最终结果，不再唤醒。
+2. 接收方在自己的会话中正常回复即可。Linkora 在任务完成或明确失败时向发起会话投递一次短消息，标明原请求号、目标和状态。通知不转发正文，会消耗发起方一次模型轮次。
+3. 发起方核对请求号后调用 `get_result` 读取结果，沿用原目标和请求号。无需另一端主动回调。请勿自动转发结果或把通知当作新的任务授权。
+
+**如何选回原会话**　只用本次 MCP 调用的上下文。Codex 提供 `_meta.threadId`。两种 Claude 使用 `claudecode/sessionId` 或 `claudecode/toolUseId`，收到工具调用 ID 时只在忙碌的 Desktop 会话中核对未结束的同一次调用，最多读每份候选记录末尾 64 KiB。无法唯一确认来源时拒绝发送。不能在工具参数里另填回调地址。旧会话若看不到 `notify`，请重连 MCP。
+
+**开销和限制**　每个异步任务只启动一个临时等待进程。Claude 使用文件事件，Codex 续聊使用退避查询，新建 Codex 会话由同一进程持有首轮连接。等待任务结果最长一小时。无常驻轮询。原 Claude 会话忙时最多再等 120 秒，期间重新核验进程身份。会话退出、磁盘断开、电脑重启或投递不明时不自动重发。
+
+| `notification` | 含义 |
+|---|---|
+| `watching` / `sending` | 正等待结果或正在投递通知 |
+| `queued` / `delivered` | 消息已排队或已在原会话中观察到。是否处理取决于接收方 |
+| `cancelled` | 原任务已在投递通知前被放弃 |
+| `failed` / `unconfirmed` / `expired` | 通知失败、未确认或超时。按原号查结果，勿重发任务 |
+
+### 新建示例
+
+```json
+{
+  "name": "create_session",
+  "arguments": {
+    "target": "claude_manager",
+    "request_id": "review_43",
+    "message": "Review the changes and report blockers.",
+    "cwd": "/absolute/path/to/repo",
+    "worktree": true,
+    "base_branch": "origin/develop",
+    "model": "Haiku 5.5",
+    "effort": "medium",
+    "wait": 30
+  }
+}
+```
+
+`worktree` 默认关闭。启用后，从本地 HEAD、指定本地分支或已有远程跟踪分支创建独立的 detached checkout，不 fetch，不切换原分支。Manager 仅为本次新建、已在沙箱复核完整路径与提交的 worktree 确认工作区信任。其他目录授权和工具审批保持原流程。
+
+Codex 新建会话时使用独立 App Server，首轮最多维持 30 分钟。普通请求应保持 MCP 连接。开启回调后，首轮由临时进程接管，收到等待回执后可以断开 MCP。Claude 通过[桌面链接](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link)预填，内部核对窗口、正文、目录和设置后提交。根据新增会话 ID、首条消息摘要和目录确认投递，无法确认时只读原回执。旧版手动草稿回执可以使用 CLI 的 `result --sid` 绑定。
+
+**Claude Manager 新建会话的正文校验**
+
+Manager 在 Mac 上显示远程画面。长文本可能换行、滚出可见范围，或者有相似字符。对超过 96 字节或含换行、且有足够长定位片段的草稿，Linkora 用本机 Vision 定位输入框并核对工作区、模型和强度。随后在目标窗口全选、复制，按 UTF-8 字节比对整段原文，连空格和换行也必须一致。只看到一段匹配文字无法触发发送。
+
+此步骤会短暂使用系统剪贴板，剪贴板历史工具可能留存内容。原内容只在内存中暂存，遇到标为私密、临时或超过 8 MiB 的内容会停止。仅在确认复制结果匹配且剪贴板未再次变化时恢复原内容。若客户端把中文全角逗号转成半角逗号，可能触发 `draft_text_mismatch`，请核对输入框。没有新复制结果、内容不一致或无法确认窗口时不发送，检查草稿和返回的 `reason`。普通短消息仍用画面校验。已有会话后台投递和原生 Claude 无障碍读取不使用这一步。
+
+### 发送、回读与执行验证
+
+- 通过 `send_message` 给 `claude_manager` 或 `claude_desktop` 的活动会话发消息时，先核验账户、UUID、运行实例和空闲状态，再把 `message` 原文投递到收件箱（`via=inbox`）。直接写任务、范围和预期结果即可。工具不添加自我介绍、路由说明或请求号。Claude 自己标记跨会话来源并执行接收端的权限策略。
+- 投递前记录会话文件位置和正文摘要，回读时只匹配该位置之后的完整跨会话正文。旧版标记和首轮输入框记录仍可按原请求号回读。遇到交错消息、摘要不符或投递不明，只查原号，不换输入框重发。
+- Codex 的排队消息保留请求标记。异步通知只带结果状态和取回信息。接收方能否执行任务取决于其权限、审批和额度。不得用此工具代替用户批准或转发已被拒绝的操作。
+- `done` 表示收到了最终回复。Claude 返回的 `tool_calls` 统计本轮主会话中记录的工具调用，包含失败的调用。判断任务是否成功，应核对回复、实际改动和复测结果。没有看到调用时不要推断对方已经改了文件。
+- 此功能是本地桌面集成，未获厂商自动化背书。使用前核对[适用条款](https://www.anthropic.com/legal/consumer-terms)及账号授权。优先在正式自动化中采用[官方 CLI 或 Agent SDK](https://code.claude.com/docs/en/headless)。
+
+### 历史会话
+
+用 `list_sessions` 搜索本账号的活动会话和本地未归档 Code 会话，每次最多返回 12 项。把原会话 ID 交给 `send_message` 即可，调用方无需操作侧栏。
+
+1. 已激活的 Manager 会话按 UUID 后台投递。沿用当前模型和强度时省略 `model`、`effort`，无需展开侧栏或选中聊天。
+2. 在 Manager 中，对未激活的会话，优先按 UUID 调用 [Claude Desktop 官方恢复命令](https://code.claude.com/docs/en/desktop#move-a-cli-session-into-desktop)。此命令要求图形桌面。沙箱终端缺少图形显示环境时跳过此步骤。命令已受理但恢复状态不明时停止，不重复打开。
+3. Manager 需要界面定位时，先查可见项和对应的折叠分组，再打开搜索，必要时限定次数上下滚动。只认唯一且完整匹配的标题。搜索框只输入标题片段，恢复后仍按 UUID 投递。界面操作可能短暂前置 Manager、展开分组或改变选中的聊天。
+4. 原生版仅尝试按无障碍树中的唯一可见标题恢复，找不到时由用户打开原会话。
+5. 仅当原 UUID 已激活、空闲且通过目标核验才投递。桌面忙、会话重名、搜索结果无法确认或恢复超时会停止。未投递时检查工具返回的 `reason` 和 `action`，必要时手动打开原会话。
+
+### 本地界面操作的范围
+
+| 任务 | 执行方式 |
+|---|---|
+| 活动会话沿用原设置续聊、各端回读、会话查询 | 后台接口，不启动界面控件程序 |
+| 新建 Codex | App Server 选择模型和推理档位，发送首轮。仅当本次启动了 ChatGPT，才另请求显示新会话 |
+| 新建 Claude 会话或指定续聊模型、强度 | 新建时用桌面输入框提交首条消息。续聊时仅通过界面核对和调整设置，随后走后台投递 |
+| 已有会话切换设置 | Codex 的模型和强度已匹配时直接排队。切换时要求目标会话当前可见且标题唯一，经 macOS 无障碍树操作，再用 App Server 复核。Mac 上调用方须获辅助功能权限 |
+| Claude Manager 中的图像窗口 | 当 Mac 无法获得按钮时，针对 Manager 的目标窗口使用本地 Vision 文字识别，按识别出的文字位置操作。不会把图像发给模型 |
+
+本地控件程序在 `platforms/macos/controls.swift`，Manager 历史导航在 `adapters/claude/common/history.swift`。Codex 桌面设置菜单在 `adapters/codex/desktop/codexSettings.swift`。Manager 模型和推理档位的文字、相对位置和切换提醒在 `adapters/claude/common/settings.swift`。需要 macOS 14 或更新版本、Xcode Command Line Tools 和相应辅助功能权限。图像窗口另需屏幕录制权限。程序按需编译、按源码摘要复用，文件位于 `.state/linkora-controls`。没有常驻截图进程，工具不会自行授予系统权限。模型只收到状态、请求号、必要的结果和受限的菜单候选。
+
+切换模型可能让 Claude 在下次发送时重新读取整段会话，增加用量。只有弹窗中的模型、重新读取会话的提示和按钮组合都符合本次请求，才会点击切换。保留「不再询问」原设置，无法核验时不发送。
+
+已激活会话按原设置发送、后台回读和通知无需等待桌面。Manager 其他会话正在生成时，仅当 Manager 处于后台、没有未命名窗口或待提交草稿时才允许打开新聊天。历史恢复仍要求其他会话空闲。
+
+Manager 的图像操作可能短暂前置窗口和移动指针。单纯移动鼠标不再中止流程。点击前仍核对指针和窗口归属。遇到键盘、点击、拖动或焦点干扰时，先等约 180 毫秒输入间隙，重新定位并验证同一窗口。每个桌面控制阶段最多尝试 3 次，间隔 300、600 毫秒，持续冲突则暂停。正常结束后尽量恢复焦点和指针。
+
+重试仅限提交前的可恢复步骤。深链、工作区授权和消息提交都不会因焦点重试而重复。新聊天的正文、工作区与指定设置必须一致。窗口不符或有未知弹窗时停止。部分界面变更可能保留。投递不明时只查原号。
+
+根据[桌面深链说明](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link)，通过链接指定目录会触发 Claude 的原生确认。仅上文说明的 Linkora 新建 Worktree 可自动确认。若已切换部分选项后失败，桌面可能保留新设置，检查目标窗口后再处理。出现 `delivery=unknown` 时只读回执，禁止换号重发。
+
+### 启动、会话与错误
+
+- **Claude Manager**。对新发送请求或显式唤起，先读沙箱状态，已运行就复用。沙箱停止时先确保 Manager 主程序已启动，再走 [Manager 官方启动命令](https://cmc.moe/zh-hans/docs/guides/terminal/)，代理检查由 Manager 处理。Linkora 不探测出口、不改代理、不直连、不重试启动。沙箱已运行而 Desktop 没打开时，尝试通过 Mac 辅助功能按账号找到 [打开桌面版](https://cmc.moe/zh-hans/docs/guides/desktop/) 按钮。需要 Manager 窗口有唯一匹配按钮。Manager 正在前台使用、权限不足、找不到按钮时停止。按钮加载期间最多等待约 5.5 秒，只发起一次点击，之后确认来宾进程已启动。
+- **已有会话**。只向 Manager 内已激活、空闲且 ID 匹配的 Code 会话投递。桌面启动后会短暂等待原会话恢复。尝试恢复后仍未激活时，需从 Desktop 选中原聊天。Codex 支持查询最近 100 条未归档线程中的受支持类型，按条件返回前 12 项。通过 ID 发送时先检查线程，ChatGPT 未运行时会请求系统启动它。发送后等待超过 3 秒、原线程空闲且仍无新轮次时，可用不带正文的后台桌面链接唤醒，可能改变应用显示的会话。未开启通知且等待过短时，休眠线程可能仍需手动打开。`get_result` 只读取结果。
+- **失败**。启动失败按 [MCP 工具错误](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling) 返回 `isError=true`。按 `stage` 定位步骤，`reason` 是脱敏分类，`action` 是处理提示。举例来说，`manager_proxy_error` 表示 Manager 报告代理问题。只有确认没有投递时才标记 `delivery=not_sent`。投递后结果不明先查原请求，切勿换号重复发送。识别到 Claude 的额度错误记录会返回 `claude_usage_limit`，不把错误正文当成回答，不自动重发。未产生错误记录时可能仍为等待状态。
+
+### 界面变更时怎样恢复
+
+1. 先用目标应用接口。需要桌面时，匹配会话和控件，执行后读取实际设置。Manager 的图像窗口可用本机 Vision 识别模型、档位和目录。无法核对正文或目标就停止。
+2. 只有部分设置错误会带 `selection`。例如 `{"field":"effort","options":["low","medium","high","xhigh","max"]}`。候选来自模型目录或受控菜单，不包含聊天、屏幕坐标、原始无障碍树、截图或权限对话框。没有可靠候选时返回空列表或仅返回失败原因。
+3. 调用者仅在 `delivery=not_sent` 后才可按用户意图改用明确等价的选项。新建操作会保留原请求号的失败记录，请先检查 `cwd`、已创建的 worktree 和待发送草稿，避免重复创建。再次调用原工具会重新校验，不提供任意点击。无法确认等价时请用户判断。投递不明时只用原号 `get_result`。
+4. 收到对方答复与对方执行任务是两件事。对方可能拒绝转交，`done` 表示收到了回复。若要求发起另一条任务，须核对该任务的独立回执，不能据此推定执行成功。
+
+## 命令行
+
+在项目目录运行，agent 参数指定**目标**。以下查询不发送消息。
+
+```sh
+./linkora sessions claude_manager test
+./linkora sessions codex
+./linkora pending claude_manager
+./linkora pending codex
+```
+
+以下为真实发送示例，先确认目标。每次独立任务使用新请求号。
+
+```sh
+sid='<从列表复制目标会话 UUID>'
+ticket=$(uuidgen)
+./linkora ask claude_manager "$sid" '只回复 OK' --request-id "$ticket" --wait 0
+./linkora result claude_manager "$ticket" --wait 30
+```
+
+- `done` 表示匹配本次请求的最终文本已返回。相同 ID、同目标、同正文只回读。换正文或目标会拒绝。
+- `pending` 或 `running` 时检查原会话是否在审批、排队或生成。Codex 独立读端在生成过程中也可能暂报 interrupted，Linkora 会继续等。长时间未更新请在原客户端核实。
+- `unknown` 代表投递或读取状态不确定。先用 `get_result` 按原请求号回读。进程异常退出后也可用 pending 找回请求 ID。没有确认原消息是否送达前不要重发。
+- `rejected` 表示本次投递前检查未通过，例如对方忙。确认状态、原因后再决定是否重新发起。若 `failed`，请查看目标客户端。
+- 必须解除遗留占用时，先人工确认再执行 `./linkora abandon claude_manager "$ticket"`。仅放弃本地等待，已经入队的任务仍可能被处理。取消 MCP 调用同样不会撤销远端消息。
+
+## 架构与边界
+
+```text
+linkora → mcp/                 六个工具、参数验证、目标白名单
+        → core/                首轮提交、续聊、去重、结果、回调、工作区
+        → adapters/registry.py 目标与启动参数，按需加载
+           ├── codex/common/             App Server、队列、轮次
+           ├── codex/desktop/            ChatGPT 生命周期和桌面设置
+           ├── claude/common/            链接、会话、增量读取、首轮绑定、界面规则
+           ├── claude/desktop/           原生 macOS 应用和本机收件箱
+           └── claude/sandboxes/manager/ Manager 账号、启动和 Linux 来宾入口
+        → platforms/apps.py     应用定位入口，按宿主系统加载
+           ├── macos/                    应用发现、控件、进程和 kqueue
+           └── linux/                    来宾 inotify
+```
+
+只在注册表声明真实可用的目标。后续沙箱与 Manager 同级，例如 `claude/sandboxes/cage/`。独立 CLI 目标可放在 `claude/cli/`、`codex/cli/`，复用协议时仍须区分会话来源。操作系统差异由 `platforms/<os>/` 承担。当前没有启用 Cage、独立 CLI 或 Windows/Linux 原生桌面，Linux 支持范围限于现有来宾通道。
+
+新适配器按 `adapters/base.py` 的约定实现接口。首轮提交前调用 `ticket.arm`，已有 ID 时保留完成回调，事后才取得 ID 时验证首条消息和目录。适配器不能直接写账本。回调核对客户端传入的元数据，只向发起会话投递。工具枚举不加载产品实现，不启动客户端、模型或控件程序。
+
+实际通信路径
+
+```text
+Codex MCP → linkora serve claude_manager → 校验 Manager 会话 → 后台收件箱投递原文
+                                  ← cm shell -T "$ACCOUNT" + inotify 增量回读
+原生 Claude → 本地会话注册记录 → 本机收件箱及 kqueue 增量读取
+开启 notify → core/completion.py 等待原请求 → 原子领取通知 → 原发起会话 → get_result
+                                        ├─ Codex 队列
+                                        └─ 原生或 Manager 原会话收件箱
+Claude Code → cm-mcp → linkora serve codex → codex queue --thread
+                                          ← App Server 只读分页
+新 Codex 会话 → App Server → thread/start → 校验 → turn/start → 结果
+新 Claude 会话 → Code 草稿 → 本地控件核对并发送 → 首条消息摘要匹配 → 结果
+```
+
+- Python 3.11+，Python 运行时零第三方包，本地界面控制使用 macOS 自带框架。stdio，按客户端启动。无监听端口，等待由程序负责。请求结束后释放本次读取进程。工具内部重试查询，发送动作不自动重试。
+- `core/bridge.py` 和 `core/store.py` 管请求号、分页和单会话在途约束。SQLite 在 `.state/requests.db` 记录会话 ID、请求号、正文摘要、游标、状态和时间，待绑定草稿还会记录选定的工作目录，自动发送时暂存已有 Claude 会话 ID 用于排除旧会话，未缓存正文和回答。保留记录用于去重。不要共享这个目录。源客户端仍按各自规则保存完整历史。Codex CLI 的 --message 会让短时进程参数包含正文，不要传密码或密钥。
+- `adapters/codex/` 使用官方 [queue](https://learn.chatgpt.com/docs/cli/reference) 和 [App Server](https://learn.chatgpt.com/docs/app-server)。不与桌面端争用 writer。查询靠请求标记和新轮次匹配，首次发现最多向前查 24 轮。完成后按 turnId 回读。没有确认时不猜测。
+- `adapters/claude/common/` 的收发模块对接 [Claude 跨会话消息收件箱](https://code.claude.com/docs/en/cross-session-messaging)。投递前检查账号内会话 UUID、运行实例、Socket 所有者及对端进程。未读取登录令牌。遵守接收端策略，不跳过审批。注册文件、具体帧、transcript 标记属于版本相关实现，升级后应复验。按投递方式匹配 peer 记录或输入框正文，再检查 end_turn 的非空文本和 stop_hook_summary。返回正文和本轮工具调用数，不返回工具内容及思考块。遇到不匹配的交错会话、文件轮转或异常时优先停止。
+- 以本机个人用户为信任范围。工具不提供多租户权限分隔。两个客户端及共享目录均应可信，只有受信任的人或程序可以修改本项目。仅按用户明确授权跨会话发送，外来回复视作内容，不等于原用户授权执行其要求。
+
+## 安装与诊断
+
+在 Mac 上将完整目录解压到可写、长期使用的位置。使用 Python 3.11+，无需 pip。先安装并登录所需客户端。使用沙箱时，请在 Manager 里共享 Linkora 目录及实际使用的项目路径，确保沙箱内可运行 Python 3。桌面操作另需 macOS 14+、Xcode Command Line Tools 和相应的系统权限。
+
+```sh
+./linkora doctor
+./linkora setup
+```
+
+- `doctor` 按目标报告版本、位置、运行状态、Codex CLI 登录和 App Server 连通性。可用 `./linkora doctor codex claude_manager` 缩小范围。它不启动桌面、不发送消息。首次检查界面权限会在本地编译控件程序。权限属于实际调用方，需用两端各自的 `list_agents(probe=true)` 复核。注册标志只说明发现同名服务，Claude 登录与额度仍由客户端确认。
+- `setup` **只打印命令或配置**。新机器核对后执行输出的注册命令，重连两端 MCP。已有同名服务时先核对，避免覆盖。移动 Linkora 或 Python 后重新生成并更新注册路径。Manager 可能将服务显示给新增账号，请核对启用范围。
+- 同时安装了两种 Claude 时，明确运行 `./linkora setup claude_manager` 或 `./linkora setup claude_desktop`。Manager 登记前先打开管理器。单账号自动识别，多个账号需设置 `LINKORA_MANAGER_ACCOUNT` 为唯一名称或 ID。生成的两端命令使用账号 ID，账号改名后仍能找到。多个沙箱同时活跃时，无法区分的桌面操作会停止。后台调用按选定 ID 执行。
+- 自动定位按显式配置、运行实例、macOS 应用登记和系统或用户应用目录查找。校验 Bundle ID 及可执行文件。登记包含安装副本与下载副本时优先唯一的标准安装，其他不明确的情况需要指定。可设置 `LINKORA_CODEX_APP`、`LINKORA_CLAUDE_APP`、`LINKORA_MANAGER_APP` 为绝对 .app 路径，用 `LINKORA_CODEX`、`LINKORA_CM` 指定命令。显式路径错误会停止。发现结果只在进程内复用 30 秒，文件移动、更新或配置变化时重新定位，无后台扫描。
+- 旧启动参数 `serve claude` 仍指向 `claude_manager`。更换账号或应用时要同步两端的环境变量。移除时按配置执行 `codex mcp remove linkora` 和 `cm mcp remove manual:linkora`，原生端从其 MCP 设置移除。不要分发 `.state`。
+- 回归测试使用 `python3 -B -m unittest discover -s tests -q`。
+
+### 原生 Claude Desktop（实验）
+
+仅用于已安装 Claude Desktop 的 Mac，支持本地 Code 会话。没有安装时，`list_agents(probe=true)` 显示 `not_installed`，不会尝试 Manager。只读查询不触发安装或启动。先用下列命令检查，不会发送消息。
+
+```sh
+./linkora sessions claude_desktop
+```
+
+已有同名 MCP 配置时先核对目标，避免覆盖原登记。以下为新机器上的配置示例，使用绝对路径。需要同时访问两个 Claude 时，在 Codex 端使用 `serve claude_desktop claude_manager`。Claude 一侧必须指定真实的调用来源，原有 Manager 的 `serve codex` 保持兼容。
+
+```sh
+PY=$(command -v python3)
+codex mcp add linkora -- "$PY" -IB "$PWD/linkora" serve claude_desktop
+# 仅在已配置 Claude Code CLI 且 Desktop Code 使用同一 MCP 配置时
+claude mcp add --scope user linkora -- "$PY" -IB "$PWD/linkora" serve codex --caller claude_desktop
+```
+
+若没有独立 CLI，在原生 Code 支持的本地 stdio MCP 配置入口填写同一 Python 绝对路径及参数 `-IB /绝对路径/linkora serve codex --caller claude_desktop`。工具名称使用 `linkora`。缺少来源元数据时不能启用异步回调，仍可用原请求号同步回读。
+
+原生版依赖本机默认会话目录、兼容的收件箱版本与桌面控件。只认本地 Code，排除 Chat、Cowork 和普通 CLI。默认使用无障碍树，无法唯一确认控件、目录授权或模型切换弹窗时停止。未知版本不保证兼容。回归时依次核对 `list_agents`、`list_sessions`、测试会话的一次收发、原号回读、模型菜单、新建及双向通知。未在真实原生客户端验证前请勿视为正式支持。
+
+## 验证范围
+
+在 macOS 上使用 Claude Manager 0.1.64、Linux ARM64 来宾及其中的 Claude Desktop Code，与 ChatGPT 桌面端的 Codex 联调。以下结果只覆盖已测环境。新版本客户端或不同账号策略需要复验。
+
+| 场景 | 已验证 | 限制 |
+| --- | --- | --- |
+| Codex 启动 Manager | 主程序退出、沙箱停止、Claude Desktop 关闭后，按 Manager 自身流程启动、打开桌面并查询历史 | Manager 后台服务仍在运行。网络和代理检查由 Manager 负责 |
+| Claude 启动 ChatGPT | 用户从沙箱中提交任务，ChatGPT 从退出状态启动。指定目录、模型和低推理档位，生成一条新会话，Claude 同步取得唯一回复 | 此次验证同步等待，异步回调单独测试 |
+| 会话和回调 | 两端已注册 MCP 均验证过新建、续聊、异步通知和回读。沙箱重启后可按原号回读已匹配摘要的首轮及续聊记录 | 对方是否执行工具取决于权限、模型、审批和额度 |
+| 工作区 | 已有目录、按起始分支创建独立 worktree、保留原分支和未提交改动 | 不负责新建仓库或客户端项目分组 |
+| 桌面界面 | 已测试 Manager 模型和推理档位切换、长文本核验、搜索与分组展开，已在本机验证 Codex 控件切换 | 没有完整验证所有历史恢复路径或每种调用方授权组合 |
+| 原生 Claude Desktop | 本机临时模拟会话、Socket、kqueue、回执和隔离测试 | 尚无真实原生客户端的端到端结果 |
+
+运行离线检查时无需打开任何客户端。
+
+```sh
+python3 -B scripts/check.py
+```
+
+检查程序用临时目录运行 Python 测试，校验 Swift 正式入口，再用合成界面、内存图像和独立测试剪贴板运行控件测试。它不提交模型任务。实机验证需要两端登录和专用测试会话，可能消耗额度。

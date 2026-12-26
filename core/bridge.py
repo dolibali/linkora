@@ -1,0 +1,177 @@
+"""Shared routing, idempotency and cursors. No prompts or answers stored here."""
+from contextlib import closing, ExitStack
+import hashlib
+import json
+import re
+import secrets
+import sqlite3
+from uuid import UUID
+
+from adapters.registry import ADAPTERS, TARGETS, ledger
+from core.store import database, notification, reserve
+from core.errors import LaunchIssue
+
+
+def sessions(agent, query="", *, wake=False, history=False):
+    if wake and not TARGETS[agent].can_wake:
+        raise ValueError("unsupported_wake_target")
+    with ADAPTERS[agent]() as a:
+        rows = a.sessions(wake=wake, history=history) if wake or history else a.sessions()
+        matches = [r for r in rows
+                   if query.casefold() in ((r.get("name") or "") + " " + r["id"]).casefold()]
+    return {"sessions": matches[:12], "more": len(matches) > 12}
+
+
+def wire_text(rid, message, *, plain=False):
+    marker = f"[linkora:{rid}]"
+    if plain or message is None:
+        return marker, message
+    return marker, f"{marker} Peer request. Reply here once.\n{message}"
+
+
+def bind_new(db, agent, old, sid, wait=0):
+    if not hasattr(ADAPTERS[agent], "bind_submitted"):
+        raise ValueError("invalid_agent")
+    if sid is not None and (not isinstance(sid, str) or str(UUID(sid)) != sid):
+        raise ValueError("invalid_session_uuid")
+    match = json.loads(old["cursor"])
+    with ADAPTERS[agent]() as a:
+        if not sid:
+            try:
+                bound = a.bind_submitted(match, wait)
+            except Exception:
+                bound = {"reason": "binding_unconfirmed"}
+            if "sid" not in bound:
+                return {"status": "unknown", "reason": bound.get("reason", "awaiting_new_session"),
+                        "delivery": "unknown", "request_id": old["id"],
+                        "action": "Check get_result later. Do not resend."}
+            sid, cursor = bound["sid"], bound["cursor"]
+        else:
+            if sid in match.get("before", ()):
+                raise ValueError("preexisting_session")
+            cursor = a.bind(sid, dict(digest=match["digest"], cwd=match["cwd"]))
+    try:
+        updated = db.execute("UPDATE tickets SET sid=?,cursor=?,state='pending' WHERE id=? AND sid IS NULL "
+                             "AND state IN ('needs_ui','unknown')", (sid, json.dumps(cursor), old["id"]))
+    except sqlite3.IntegrityError:
+        raise ValueError("session_busy_check_pending") from None
+    row = db.execute("SELECT * FROM tickets WHERE id=?", (old["id"],)).fetchone()
+    if not updated.rowcount and row["sid"] != sid:
+        raise ValueError("request_changed_read_again")
+    return row
+
+
+def check_settings(model, effort):
+    if any(v is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9. _-]{0,63}", v)
+           for v in (model, effort)):
+        raise ValueError("invalid_settings")
+
+
+def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=2400, offset=0,
+            model=None, effort=None, wake_queued=False):
+    if agent not in ADAPTERS:
+        raise ValueError("unsupported_agent")
+    if not all(type(n) is int for n in (wait, limit, offset)) or not (
+        0 <= wait <= 600 and 1 <= limit <= 16000 and 0 <= offset <= 10000000
+    ):
+        raise ValueError("invalid_limits")
+    if request_id is None and message is not None:
+        request_id = secrets.token_hex(8)
+    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,48}", request_id):
+        raise ValueError("invalid_request_id")
+    digest = None
+    settings = model is not None or effort is not None
+    if message is not None:
+        if not isinstance(message, str) or not message.strip() or "\0" in message or len(message.encode()) > 8192:
+            raise ValueError("invalid_message_max_8192_bytes")
+        if not isinstance(sid, str) or str(UUID(sid)) != sid:
+            raise ValueError("invalid_session_uuid")
+        body_digest = hashlib.sha256(message.encode()).hexdigest()
+        if settings:
+            check_settings(model, effort)
+            digest = "settings:" + hashlib.sha256(json.dumps([message, model, effort]).encode()).hexdigest()
+        else:
+            digest = body_digest
+    with closing(database()) as db:
+        old = db.execute("SELECT * FROM tickets WHERE id=?", (request_id,)).fetchone()
+        replay = old and message is not None
+        if old:
+            if old["agent"] != ledger(agent) or (message is not None and (
+                    old["sid"] != sid or old["digest"] != digest)):
+                raise ValueError("request_conflict")
+            if old["sid"] is None and old["state"] in ("needs_ui", "unknown"):
+                if not sid and old["state"] == "needs_ui":
+                    return {"request_id": request_id, "status": "needs_ui",
+                            "action": "After sending the draft, supply its new sid. Do not resend."}
+                old = bind_new(db, agent, old, sid, wait)
+                if isinstance(old, dict):
+                    return {**old, **notification(db, request_id)}
+            if sid is not None and sid != old["sid"]:
+                raise ValueError("session_mismatch")
+            if old["state"] in ("abandoned", "rejected", "starting") or (
+                    old["state"] == "failed" and not hasattr(ADAPTERS[agent], "bind_submitted")):
+                return {"request_id": request_id, "status": old["state"], **notification(db, request_id)}
+            sid = old["sid"]
+            message = None  # idempotent retry: read only
+        elif message is None:
+            raise ValueError("unknown_request")
+        elif db.execute("SELECT 1 FROM tickets WHERE agent=? AND sid=? "
+                        "AND state IN ('pending','running','unknown')", (ledger(agent), sid)).fetchone():
+            raise ValueError("session_busy_check_pending")
+        with ADAPTERS[agent]() as a, ExitStack() as stack:
+            delivered = False
+            bind_message = getattr(a, "message_cursor", None)
+            marker, wire = wire_text(request_id, message, plain=bind_message is not None)
+            if old:
+                cursor = json.loads(old["cursor"])
+                if wake_queued and hasattr(a, "arm_queue_wake") and not old["digest"].startswith(a.start_prefix):
+                    a.arm_queue_wake()
+            else:
+                if settings:
+                    a.validate_settings(model, effort)
+                cursor = a.prepare(sid)
+                if settings:
+                    via = a.configure(stack, sid, cursor, model, effort)
+                if bind_message is not None:
+                    cursor = bind_message(cursor, body_digest)
+                reserve(db, agent, sid, request_id, digest, cursor)
+            try:
+                if settings and not old:
+                    data = a.exchange(sid, marker, cursor, wire, 0)
+                    delivered = True
+                    stack.close()  # Do not hold the desktop while the peer thinks.
+                    if wait and data["status"] in ("pending", "running"):
+                        data = a.exchange(sid, marker, cursor, None, wait)
+                else:
+                    data = a.exchange(sid, marker, cursor, wire, wait)
+            except Exception as e:
+                reason = str(e) if isinstance(e, (ValueError, RuntimeError)) else type(e).__name__
+                safe = not delivered and not old and reason in getattr(a, "rejected_before_send", ())
+                data = {"status": "rejected" if safe else "unknown", "reason": reason[:120]}
+                if safe:
+                    data["delivery"] = "not_sent"
+                elif isinstance(e, LaunchIssue):
+                    data.update(stage=e.stage, delivery="unknown", action="Check the original request. Do not resend.")
+        data["request_id"] = request_id
+        if replay:
+            data["replayed"] = True
+        if old:
+            data.update(notification(db, request_id))
+        if settings and not old:
+            data["settings_checked_by"] = via
+        if old and (old["digest"] or "").startswith(("start:", "auto:start:")):
+            data["sid"] = sid
+        if data["status"] == "done":
+            new_cursor = data.pop("_cursor", cursor)
+            if not old or old["state"] != "done" or cursor != new_cursor:
+                db.execute("UPDATE tickets SET state='done', cursor=? WHERE id=? AND state!='abandoned'",
+                           (json.dumps(new_cursor), request_id))
+        else:
+            db.execute("UPDATE tickets SET state=? WHERE id=? AND state IN ('pending','running','unknown')",
+                       (data["status"], request_id))
+        if "text" in data:
+            text = data["text"]
+            data["text"] = text[offset:offset + limit]
+            if len(text) > offset + limit:
+                data["next_offset"] = offset + limit
+        return data

@@ -1,0 +1,54 @@
+# Linkora
+
+[English](README.md) · [完整使用指南](docs/guide.zh-CN.md) · [MIT 许可证](LICENSE)
+
+Linkora 是一个在 Mac 上运行的 MCP 服务。你可以让 Codex 把改动交给 Claude Desktop 里的已有会话评审，也可以让 Claude 在独立的 Git worktree 中新建 Codex 会话。任务完成后，Linkora 可以通知最初发起请求的会话。
+
+> 请让 Claude 在之前的评审会话里检查本次改动，完成后通知我。
+
+客户端沿用各自的登录和额度。Linkora 通过标准输入输出通信，无需额外的 API Key，也不开监听端口。已激活会话的普通消息和回读走后台。部分界面操作会短暂占用前台或移动指针。
+
+## 支持范围
+
+| 目标 | 客户端 | 验证情况 |
+| --- | --- | --- |
+| `codex` | ChatGPT 桌面端中的 Codex | 已实测新建、续聊、回读、冷启动和回调 |
+| `claude_manager` | Claude Manager 沙箱中的 Claude Desktop Code | 已与 Codex 双向实测。启动测试时 Manager 后台服务在运行 |
+| `claude_desktop` | 原生 macOS Claude Desktop Code | 实验支持，已做模拟验证，尚未在真实客户端实测 |
+
+Claude 仅支持本地 Code 会话。当前以 macOS 为宿主，Linux 仅用于 Manager 沙箱。Windows 和 Linux 桌面端暂未支持。
+
+## 快速开始
+
+1. 将项目克隆或解压到可长期保留的可写目录。需要 macOS 14+ 和 Python 3.11+，无需安装第三方 Python 包。界面操作还需要 Xcode Command Line Tools。
+2. 登录两端应用。使用 Manager 时，打开管理器，将 Linkora 所在目录和必要的工作目录共享给沙箱。
+3. 在项目根目录执行以下命令。
+
+```sh
+./linkora doctor
+./linkora setup
+```
+
+4. **核对并执行输出的注册命令，或填写输出的 MCP 配置。** `setup` 只生成说明。已有同名服务时先核对，注册后重连两端 MCP。
+5. 先说「列出对方应用的已有会话，不唤醒、不发送任务」，确认目标和权限符合预期。
+
+如果同时装了两种 Claude，使用 `./linkora setup claude_manager` 或 `./linkora setup claude_desktop` 指定目标。Manager 只有一个账号时自动识别。多个账号时，先设置 `LINKORA_MANAGER_ACCOUNT` 为唯一账号名或 ID。移动项目或 Python 后，需要同步更新两端注册路径。
+
+## 使用提示
+
+- **查找目标**　`list_agents`、`list_models` 和 `list_sessions` 分别查询可用应用、模型和会话。
+- **交办任务**　`create_session` 新建后直接发送，`send_message` 复用已有会话。新建 Codex 会话需要绝对工作目录，按需选择模型、推理强度、worktree 和起始分支。
+- **等待结果**　短任务可用 `wait` 同步等候。长任务用 `notify=true`，原会话收到一次短通知后用 `get_result` 读取结果。自动通知需要客户端提供来源信息，可能消耗额外的模型轮次。
+- **避免重复投递**　投递状态不明时，用原请求号回读，勿换号重发。`done` 表示已取得最终回复，仍需核对实际执行结果。
+
+## 使用前须知
+
+只接入可信客户端。接收方可能在自身权限内调用工具，敏感操作由你确认。部分桌面功能需要辅助功能权限，Manager 的图像窗口还可能需要屏幕录制权限，并短暂使用系统剪贴板。请勿在任务里放密钥。
+
+`.state/` 保存请求记录、路径和会话标识，请勿上传或分享。客户端可能保留完整聊天记录。Linkora 是独立项目，部分功能依赖客户端的本地会话格式和界面。客户端升级后建议复验，并遵守各服务的使用条款。
+
+## 开发与测试
+
+在安装了 Swift 和 Git 的 Mac 上运行 `python3 -B scripts/check.py`。离线检查覆盖 Python 测试、Swift 类型检查、模拟控件和文字识别，无需登录或消耗模型额度。
+
+[工具参数与回调](docs/guide.zh-CN.md#六个工具) · [安装与排障](docs/guide.zh-CN.md#安装与诊断) · [架构与边界](docs/guide.zh-CN.md#架构与边界) · [实测范围](docs/guide.zh-CN.md#验证范围)

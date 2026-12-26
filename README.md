@@ -1,0 +1,63 @@
+# Linkora
+
+[简体中文](README.zh-CN.md) · [MCP 工具与故障排查](docs/guide.zh-CN.md) · [MIT License](LICENSE)
+
+Linkora is a local MCP server for handing work between coding agents on the same Mac. Ask Codex to get a second opinion from an existing Claude Desktop Code session, or ask Claude to start a Codex task in a separate Git worktree. The reply can wake the conversation that asked.
+
+> “Ask Claude to review my changes on the current branch. Tell me when the review is ready.”
+
+Linkora uses the accounts and quotas of the connected apps. It runs over stdio, needs no additional API key, and opens no listening port. Normal sends to active sessions and result reads run in the background. Some desktop actions can briefly move the pointer or take focus.
+
+## Supported clients
+
+| MCP target | Client | Verification |
+| --- | --- | --- |
+| `codex` | Codex in ChatGPT Desktop | Tested on macOS with the Codex CLI and App Server |
+| `claude_manager` | Claude Desktop Code inside Claude Manager | Tested in both directions with Codex, including startup and completion notifications |
+| `claude_desktop` | Native Claude Desktop Code on macOS | Experimental. Local fixtures only, no live client test yet |
+
+Only local Code sessions are supported on the Claude side. Linux support is limited to the Manager guest. Windows and Linux desktop hosts are outside this release.
+
+## Get started
+
+1. Clone or unpack the project into a writable folder you plan to keep. Use Python 3.11+ on macOS 14+. No pip packages are required. Install Xcode Command Line Tools for desktop controls.
+2. Sign in to your clients. If using Manager, open it and share the Linkora directory and any required workspaces with the selected sandbox.
+3. Run these commands in the project root.
+
+```sh
+./linkora doctor
+./linkora setup
+```
+
+4. **Review and apply the printed commands or MCP configuration.** `setup` only prints instructions. Check for an existing registration first. Reconnect MCP in both apps.
+5. Try “List the available sessions in the other app without waking it.” This reads session metadata without sending a task.
+
+If both Claude variants are installed, run `./linkora setup claude_manager` or `./linkora setup claude_desktop`. For multiple Manager accounts, set `LINKORA_MANAGER_ACCOUNT` to a unique account name or ID before setup. The generated commands pin the selected ID. Moving the project or Python requires updating the registered paths.
+
+## Six tools
+
+| Tool | What it does |
+| --- | --- |
+| `list_agents` | Show configured destinations. Pass `probe=true` to check status and accessibility. |
+| `list_models` | List models and available effort levels. Claude may briefly open a menu. |
+| `list_sessions` | Find a session by title or UUID. Claude targets support explicit `wake=true`. |
+| `create_session` | Start a session and send the first task. Optionally choose a model, effort, workspace, worktree and base branch. Codex requires an absolute `cwd`. |
+| `send_message` | Send once to an existing session by `sid`. |
+| `get_result` | Retrieve the reply using the original `request_id`. Supports waiting and pagination. |
+
+For short tasks, set `wait` in seconds. For a longer task, pass `notify=true` and let the original conversation finish its turn. Linkora sends a short status message back to that conversation when the result is ready. The recipient can then call `get_result`. Notifications require caller metadata and may consume another model turn.
+
+**If delivery is uncertain, keep the original request ID.** Read the result instead of submitting the task again. A `done` result means a final reply arrived. Check the reply and any claimed changes separately.
+
+## Before enabling desktop access
+
+- Register only trusted clients. A task can run tools with the destination session's permissions. Review requests for credentials, approvals, or changes to your system yourself.
+- Some operations need macOS Accessibility. Manager's image-based controls can also require Screen Recording and briefly use the clipboard. Clipboard history tools may retain copied text.
+- Keep `.state/` private. It contains local request metadata, paths and session identifiers. Client transcripts may retain full messages. Avoid secrets in prompts, logs and issue reports.
+- This is an independent integration. Some features depend on client-specific session formats and UI behavior. Recheck compatibility after upgrades and follow the terms of each service.
+
+## Development
+
+Run `python3 -B scripts/check.py` on a Mac with Swift and Git. It runs offline Python tests, type-checks the desktop helper, and tests synthetic controls and text recognition. No signed-in clients or model calls are required.
+
+The [MCP contract](mcp/tools.py), [adapter registry](adapters/registry.py) and [platform backends](platforms/) are separate. See the [architecture and verification notes](docs/guide.zh-CN.md#架构与边界) for details.
