@@ -19,13 +19,19 @@ def database():
         state TEXT, created INTEGER DEFAULT (unixepoch()))""")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_active ON tickets(agent, sid)
                   WHERE state IN ('pending','running','unknown')""")
+    db.execute("""CREATE INDEX IF NOT EXISTS session_tickets ON tickets(agent, sid, state)""")
     db.execute("""CREATE TABLE IF NOT EXISTS notifications (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)""")
     return db
 
 
-def reserve(db, agent, sid, rid, digest, cur):
+def reserve(db, agent, sid, rid, digest, cur, *, queued=False):
     try:
+        if queued:
+            if not db.execute("UPDATE tickets SET state='pending',cursor=? WHERE id=? AND state='queued'",
+                              (json.dumps(cur), rid)).rowcount:
+                raise ValueError("queue_cancelled")
+            return
         db.execute("INSERT INTO tickets(id,agent,sid,digest,cursor,state) VALUES(?,?,?,?,?,'pending')",
                    (rid, ledger(agent), sid, digest, json.dumps(cur)))
     except sqlite3.IntegrityError:
@@ -44,13 +50,13 @@ def pending(agent):
     with closing(database()) as db:
         return [dict(row) for row in db.execute(
             "SELECT id AS request_id, sid, state FROM tickets WHERE agent=? "
-            "AND state IN ('starting','needs_ui','pending','running','unknown') ORDER BY created DESC LIMIT 12", (ledger(agent),))]
+            "AND state IN ('starting','needs_ui','queued','pending','running','unknown') ORDER BY created DESC LIMIT 12", (ledger(agent),))]
 
 
 def abandon(agent, request_id):
     with closing(database()) as db:
         n = db.execute("UPDATE tickets SET state='abandoned' WHERE agent=? AND id=? "
-                       "AND state IN ('starting','needs_ui','pending','running','unknown')", (ledger(agent), request_id)).rowcount
+                       "AND state IN ('starting','needs_ui','queued','pending','running','unknown')", (ledger(agent), request_id)).rowcount
         if n:
             db.execute("UPDATE notifications SET state='cancelled' WHERE id=? AND state='watching'", (request_id,))
         return {"released": bool(n)}

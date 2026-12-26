@@ -14,7 +14,7 @@ class DesktopAdapter(AbstractContextManager):
     isolated_draft = False
     can_trust_worktree = False
     workspace_error = ("workspace_unavailable", "Check the local folder and its base commit.")
-    capabilities = ("history", "restore", "models_ui", "effort", "worktree", "wake")
+    capabilities = ("history", "restore", "models_ui", "effort", "worktree", "wake", "queue", "follow_up")
     start_prefix = "auto:start:"
     slots = threading.BoundedSemaphore(1)
     wire_limit = 8192
@@ -180,6 +180,19 @@ class DesktopAdapter(AbstractContextManager):
     @staticmethod
     def message_cursor(cursor, digest):
         return [*cursor, {"peer": digest}]
+
+    @staticmethod
+    def with_follow_up(cursor, digest):
+        if len(cursor) != 4 or not isinstance(cursor[3], dict):
+            raise ValueError("unbound_turn")
+        binding = cursor[3]
+        return [*cursor[:3], {**binding, "follow": [*binding.get("follow", []), digest]}]
+
+    @classmethod
+    def steer(cls, sid, parent, cursor, message):
+        with cls() as client:
+            client.runtime.ensure()
+            return client.call("steer", sid=sid, marker="", cursor=cursor, text=message, wait=0)
 
     def exchange(self, sid, marker, cursor, text, wait):
         if not text:

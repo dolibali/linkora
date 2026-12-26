@@ -220,8 +220,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_busy_codex_queue_does_not_switch_desktop(self):
         client = Codex()
-        client.wake_at = 1
-        with patch.object(client, "wake_queued") as wake, patch.object(client, "turns", return_value={
+        with patch("adapters.codex.desktop.open_app") as wake, patch.object(client, "turns", return_value={
                 "data": [{"id":"existing", "status":"inProgress"}]}):
             client.exchange(self.caller, "[test]", "existing", None, 0)
             wake.assert_not_called()

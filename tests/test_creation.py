@@ -237,13 +237,13 @@ class CodexSettingsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "codex_settings_mismatch"):
                 client.configure(stack, "session", "turn", "demo", "medium")
 
-    def test_wake_only_opens_the_thread_without_prompt(self):
+    def test_queue_does_not_navigate_to_an_idle_thread(self):
         client = Codex()
-        with patch("adapters.codex.desktop.open_app") as launch, patch("subprocess.check_output") as probe, \
-                patch("adapters.codex.desktop.desktop") as app:
-            app.return_value.path = "/tmp/My Client.app"
-            client.wake_at = 1
-            client.wake_queued("session")
-            self.assertIsNone(client.wake_at)
-            probe.assert_not_called()
-            launch.assert_called_once_with("/tmp/My Client.app", "codex://threads/session")
+        client.bin = "codex"
+        with patch("adapters.codex.desktop.open_app") as launch, patch("subprocess.run") as queue, \
+                patch("time.monotonic", side_effect=range(1, 32)), patch("time.sleep"), \
+                patch.object(client, "turns", return_value={"data": []}):
+            client.exchange("session", "[test]", "", "message", 8)
+            client.exchange("session", "[test]", "", None, 5)
+            queue.assert_called_once()
+            launch.assert_not_called()

@@ -16,7 +16,7 @@ def checkpoint(path):
 
 class Reply:
     """Read a plain peer task, a composer submission, or a legacy marked turn."""
-    def __init__(self, sid, marker, draft=False, expected=None, peer_digest=None):
+    def __init__(self, sid, marker, draft=False, expected=None, peer_digest=None, follow=()):
         self.expected = expected
         self.peer_digest = peer_digest
         self.tool_calls = 0
@@ -25,6 +25,8 @@ class Reply:
         self.sid, self.marker = sid, marker
         self.started = False
         self.turn_prompt_id = None
+        self.follow = list(follow)
+        self.continued = False
         self.seen = set()
         self.parts = {}
         self.final = None
@@ -35,7 +37,18 @@ class Reply:
         self.turn_prompt_id = prompt.get("turnPromptId")
 
     def feed(self, j):
-        if j.get("isSidechain") or j.get("type") not in ("user", "assistant", "system"):
+        if j.get("isSidechain"):
+            return
+        if j.get("type") == "attachment" and self.started and self.follow:
+            item = j.get("attachment", {})
+            if isinstance(item, dict) and item.get("type") == "queued_command":
+                require(j.get("sessionId") == self.sid and j.get("entrypoint") == "claude-desktop",
+                        "session_changed")
+                require(isinstance(item.get("origin"), dict) and item["origin"].get("kind") == "peer"
+                        and peer_matches(item.get("prompt"), self.follow[0]), "interleaved_turn")
+                self.follow.pop(0)
+            return
+        if j.get("type") not in ("user", "assistant", "system"):
             return
         require(j.get("sessionId") == self.sid and j.get("entrypoint") == "claude-desktop",
                 "session_changed")
@@ -54,7 +67,13 @@ class Reply:
                 return
             if isinstance(c, list) and any(b.get("type") == "tool_result" for b in c):
                 return
-            if self.peer_digest and not self.started:
+            if (self.follow and self.stopped and self.final and j.get("turnOrigin") == "peer"
+                    and peer_matches(c, self.follow[0])):
+                # A late amendment can land just after stop_hook_summary.
+                self.follow.pop(0)
+                self.stopped, self.final, self.continued = False, None, True
+                self._start(j)
+            elif self.peer_digest and not self.started:
                 # Desktop tags inbox tasks as both isMeta and turnOrigin=peer.
                 if j.get("turnOrigin") == "peer":
                     require(peer_matches(c, self.peer_digest), "peer_identity_mismatch")
@@ -103,7 +122,7 @@ class Reply:
         self.final = mid if msg.get("stop_reason") == "end_turn" else None
 
     def answer(self):
-        if self.final and self.stopped:
+        if self.final and self.stopped and not self.follow:
             return "\n".join(self.parts[self.final]).strip()
 
 

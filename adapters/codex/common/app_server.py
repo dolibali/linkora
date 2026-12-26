@@ -47,7 +47,6 @@ class AppServer:
         self.options = None
         self.observed = {}
         self.ack_only = False
-        self.wake_at = None
 
     def __enter__(self):
         self.p = subprocess.Popen([self.bin, "app-server", "--stdio"], cwd=Path.home(),
@@ -78,10 +77,12 @@ class AppServer:
         end = time.monotonic() + 10
         while True:
             msg = self.read_event(end)
-            if method == "turn/start" and msg.get("method") == "turn/completed":
+            if method in ("turn/start", "turn/steer") and msg.get("method") == "turn/completed":
                 self.early_completion = msg
             if msg.get("id") == self.seq and "method" not in msg:
                 if "error" in msg:
+                    if method == "thread/resume" and "active writer" in str(msg["error"].get("message", "")):
+                        raise ValueError("desktop_owns_thread")
                     raise ValueError("codex_" + method + "_failed")
                 return msg["result"]
 
@@ -145,9 +146,22 @@ class AppServer:
                           input=[{"type": "text", "text": text, "text_elements": []}])
         return result["turn"]["id"]
 
-    def finish(self, sid, turn, marker):
+    @staticmethod
+    def steer(sid, parent, cursor, message):
+        from .steering import steer
+        return steer(sid, parent, cursor, message)
+
+    def finish(self, sid, turn, marker, control):
         end = time.monotonic() + 1800
         while time.monotonic() < end:
+            if control and self.p and not self.early_completion and b"\n" not in self.buf:
+                ready = select.select([self.p.stdout, control], [], [], max(0, end-time.monotonic()))[0]
+                if not ready:
+                    break
+                if control in ready:
+                    from .steering import accept
+                    accept(control, self.rpc, sid, turn)
+                    continue
             event = self.early_completion or self.read_event(end)
             self.early_completion = None
             if event.get("method") != "turn/completed":
@@ -207,7 +221,6 @@ class AppServer:
                            cwd=Path.home(), stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=12, check=True)
-            self.arm_queue_wake()
             if not wait:
                 return {"status": "pending"}
         deadline = time.monotonic() + wait
@@ -217,10 +230,6 @@ class AppServer:
         while True:
             head = self.turns(sid)["data"]
             key = (head[0]["id"], head[0]["status"]) if head else None
-            if key and (key[0] != cursor or key[1] == "inProgress"):
-                self.wake_at = None
-            elif self.wake_at and time.monotonic() >= self.wake_at:
-                self.wake_queued(sid)
             # Once identified, an in-progress turn only needs the lightweight
             # head lookup. Re-read full items on a transition or partial save.
             partial = result["status"] == "running" and key and key[1] != "inProgress"

@@ -157,8 +157,11 @@ def transcript(sid):
     return paths[0]
 
 
-def deliver(j, text, path, cursor):
-    require(j["status"] == "idle", "busy")
+def deliver(j, text, path, cursor, *, follow_up=False):
+    if follow_up:
+        require(j["status"] == "busy", "turn_not_active")
+    else:
+        require(j["status"] == "idle", "busy")
     require(j.get("peerProtocol") == 1 and j.get("messagingSocketPath"), "inbox_unavailable")
     sock = Path(j["messagingSocketPath"])
     require(sock.is_absolute() and not sock.is_symlink() and sock.is_socket()
@@ -262,10 +265,11 @@ def watch(path, req, target):
         mode = cursor[3] if len(cursor) == 4 else None
         binding = mode if isinstance(mode, dict) else {}
         reply = Reply(req["sid"], req["marker"], draft=mode == "draft",
-                      expected=binding.get("composer"), peer_digest=binding.get("peer"))
+                      expected=binding.get("composer"), peer_digest=binding.get("peer"),
+                      follow=binding.get("follow", ()))
         with path.open("rb") as stream:
             stream.seek(cursor[2])
-            if target:
+            if target and req["op"] != "steer":
                 deliver(target, req["text"], path, cursor[:3])
             identity = cursor[:2]
             # A Manager guest remount can renumber st_dev. Only a read of a
@@ -286,13 +290,20 @@ def watch(path, req, target):
                         stream.seek(pos)
                         break
                     reply.feed(json.loads(line))
+                    if req["op"] == "steer" and (reply.failure or reply.answer()):
+                        raise ValueError("turn_not_active")
                     if req.get("op") == "notify" and reply.started:
                         return {"status": "delivered"}
                     if reply.failure:
                         return {"status": "failed", "reason": reply.failure, "delivery": "received",
                                 "action": "Check the original Claude session. Do not automatically retry."}
                     if answer := reply.answer():
-                        return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls}
+                        return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls,
+                                **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
+                if req["op"] == "steer":
+                    require(reply.started and not reply.stopped and not reply.follow, "turn_not_ready")
+                    deliver(target, req["text"], path, [*identity, stream.tell()], follow_up=True)
+                    return {"status": "pending", "delivery": "unconfirmed"}
                 left = deadline - time.monotonic()
                 if left <= 0 or not changed(left):
                     if req.get("op") == "notify":
@@ -375,14 +386,16 @@ def main(req):
             time.sleep(delay)
             delay = min(delay * 2, 1)
     if op == "prepare":
-        if len(resolve(sid)) != 1:
+        active = resolve(sid)
+        if len(active) != 1:
             return {"inactive": True}
+        require(active[0].get("status") != "busy", "busy")
         return {"cursor": checkpoint(transcript(sid))}
     path = transcript(sid)
     if op == "bind":
         return bind_draft(path, sid, req["digest"], req.get("cwd"))
     target = None
-    if op == "ask":
+    if op in ("ask", "steer"):
         matches = resolve(sid)
         require(len(matches) == 1, "session_not_active")
         target = matches[0]

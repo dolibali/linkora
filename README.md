@@ -42,10 +42,12 @@ If both Claude variants are installed, run `./linkora setup claude_manager` or `
 | `list_models` | List models and available effort levels. Claude may briefly open a menu. |
 | `list_sessions` | Find a session by title or UUID. Claude targets support explicit `wake=true`. |
 | `create_session` | Start a session and send the first task. Optionally choose a model, effort, workspace, worktree and base branch. Codex requires an absolute `cwd`. |
-| `send_message` | Send once to an existing session by `sid`. |
+| `send_message` | Send a separate task by `sid`, or amend a running task with `follow_up_to`. |
 | `get_result` | Retrieve the reply using the original `request_id`. Supports waiting and pagination. |
 
 For short tasks, set `wait` in seconds. For a longer task, pass `notify=true` and let the original conversation finish its turn. Linkora sends a short status message back to that conversation when the result is ready. The recipient can then call `get_result`. Notifications require caller metadata and may consume another model turn.
+
+**Busy sessions.** Independent tasks wait in order and keep their own receipts. To amend a running task, send to the same session with a fresh `request_id` and `follow_up_to` set to the original ID. Read the original result and reuse its callback. Claude may process a late update in the next turn. Codex can steer a turn owned by Linkora. Desktop-owned threads use the background queue and report `steerable=false`. To require steering on an existing idle Codex thread, set `steerable=true` on the initial send. This requires an available writer and cannot handle interactive approvals.
 
 **If delivery is uncertain, keep the original request ID.** Read the result instead of submitting the task again. A `done` result means a final reply arrived. Check the reply and any claimed changes separately.
 

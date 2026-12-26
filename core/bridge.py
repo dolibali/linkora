@@ -68,7 +68,7 @@ def check_settings(model, effort):
 
 
 def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=2400, offset=0,
-            model=None, effort=None, wake_queued=False):
+            model=None, effort=None, follow_up_to=None, steerable=None, _dequeue=False):
     if agent not in ADAPTERS:
         raise ValueError("unsupported_agent")
     if not all(type(n) is int for n in (wait, limit, offset)) or not (
@@ -92,8 +92,27 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             digest = "settings:" + hashlib.sha256(json.dumps([message, model, effort]).encode()).hexdigest()
         else:
             digest = body_digest
+        if steerable is not None:
+            if not getattr(ADAPTERS[agent], "owns_first_turn", False):
+                raise ValueError("unsupported_steerable_option")
+            digest = ("owned:" if steerable else "native:") + digest
     with closing(database()) as db:
+        if follow_up_to is not None:
+            from core.outbox import follow_up
+            if message is None or settings or steerable is not None:
+                raise ValueError("invalid_follow_up")
+            return follow_up(db, agent, sid, request_id, follow_up_to, message, body_digest)
+        can_queue = "queue" in getattr(ADAPTERS[agent], "capabilities", ())
+        from core.outbox import enqueue, wait_for_slot
         old = db.execute("SELECT * FROM tickets WHERE id=?", (request_id,)).fetchone()
+        if old and old["state"] == "queued" and old["agent"] == ledger(agent):
+            old, remaining = wait_for_slot(db, old, wait if message is None else 0)
+            if message is None:
+                wait = remaining
+        if _dequeue:
+            if not old or old["state"] != "queued" or old["sid"] != sid or old["digest"] != digest or old["agent"] != ledger(agent):
+                raise ValueError("queue_cancelled")
+            old = None
         replay = old and message is not None
         if old:
             if old["agent"] != ledger(agent) or (message is not None and (
@@ -108,15 +127,21 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                     return {**old, **notification(db, request_id)}
             if sid is not None and sid != old["sid"]:
                 raise ValueError("session_mismatch")
-            if old["state"] in ("abandoned", "rejected", "starting") or (
+            if old["state"] in ("steering", "follow_up"):
+                return json.loads(old["cursor"])
+            if old["state"] in ("abandoned", "rejected", "starting", "queued") or (
                     old["state"] == "failed" and not hasattr(ADAPTERS[agent], "bind_submitted")):
-                return {"request_id": request_id, "status": old["state"], **notification(db, request_id)}
+                return {"request_id": request_id, "status": old["state"], **notification(db, request_id),
+                        **({"replayed": True} if replay else {})}
             sid = old["sid"]
             message = None  # idempotent retry: read only
         elif message is None:
             raise ValueError("unknown_request")
-        elif db.execute("SELECT 1 FROM tickets WHERE agent=? AND sid=? "
-                        "AND state IN ('pending','running','unknown')", (ledger(agent), sid)).fetchone():
+        elif not _dequeue and (active := db.execute("SELECT state FROM tickets WHERE agent=? AND sid=? "
+                "AND state IN ('pending','running','unknown','queued') ORDER BY state='unknown' DESC LIMIT 1",
+                (ledger(agent), sid)).fetchone()):
+            if can_queue and active["state"] != "unknown":
+                return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
             raise ValueError("session_busy_check_pending")
         with ADAPTERS[agent]() as a, ExitStack() as stack:
             delivered = False
@@ -124,24 +149,37 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             marker, wire = wire_text(request_id, message, plain=bind_message is not None)
             if old:
                 cursor = json.loads(old["cursor"])
-                if wake_queued and hasattr(a, "arm_queue_wake") and not old["digest"].startswith(a.start_prefix):
-                    a.arm_queue_wake()
             else:
                 if settings:
                     a.validate_settings(model, effort)
-                cursor = a.prepare(sid)
+                try:
+                    cursor = a.prepare(sid)
+                except ValueError as exc:
+                    if str(exc) == "busy" and can_queue and not _dequeue:
+                        return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
+                    raise
                 if settings:
                     via = a.configure(stack, sid, cursor, model, effort)
                 if bind_message is not None:
                     cursor = bind_message(cursor, body_digest)
-                reserve(db, agent, sid, request_id, digest, cursor)
+                if hasattr(a, "select_owner"):
+                    a.select_owner(db, sid, steerable)
+                try:
+                    reserve(db, agent, sid, request_id, digest, cursor, queued=_dequeue)
+                except ValueError as exc:
+                    if str(exc) == "request_or_session_busy" and can_queue and not _dequeue:
+                        return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
+                    raise
             try:
                 if settings and not old:
                     data = a.exchange(sid, marker, cursor, wire, 0)
                     delivered = True
                     stack.close()  # Do not hold the desktop while the peer thinks.
                     if wait and data["status"] in ("pending", "running"):
-                        data = a.exchange(sid, marker, cursor, None, wait)
+                        reply = a.exchange(sid, marker, cursor, None, wait)
+                        if "steerable" in data:
+                            reply["steerable"] = data["steerable"]
+                        data = reply
                 else:
                     data = a.exchange(sid, marker, cursor, wire, wait)
             except Exception as e:
@@ -164,8 +202,16 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
         if data["status"] == "done":
             new_cursor = data.pop("_cursor", cursor)
             if not old or old["state"] != "done" or cursor != new_cursor:
-                db.execute("UPDATE tickets SET state='done', cursor=? WHERE id=? AND state!='abandoned'",
-                           (json.dumps(new_cursor), request_id))
+                # A background watcher may still hold the cursor from before a follow-up.
+                changed = db.execute("UPDATE tickets SET state='done',cursor=? WHERE id=? AND cursor=? "
+                                     "AND state!='abandoned'", (json.dumps(new_cursor), request_id,
+                                     old["cursor"] if old else json.dumps(cursor))).rowcount
+                if not changed:
+                    state, latest = db.execute("SELECT state,cursor FROM tickets WHERE id=?", (request_id,)).fetchone()
+                    if state != "done":
+                        return {"request_id": request_id, "status": state}
+                    if json.loads(latest) != new_cursor:
+                        return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
         else:
             db.execute("UPDATE tickets SET state=? WHERE id=? AND state IN ('pending','running','unknown')",
                        (data["status"], request_id))

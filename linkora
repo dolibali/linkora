@@ -26,6 +26,12 @@ def main():
         return serve(destinations(args), caller=caller)
 
     if sys.argv[1:2] == ["_notify"]:
+        if sys.argv[2:] == ["--resume"]:
+            from adapters.codex.common.steering import run_turn
+            return run_turn(*json.load(sys.stdin))
+        if sys.argv[2:] == ["--queued"]:
+            from core.outbox import run_queued
+            return run_queued(*json.load(sys.stdin))
         from core.completion import worker, start_worker
         return worker(sys.argv[2]) if len(sys.argv) == 3 else start_worker()
 
@@ -59,6 +65,8 @@ def main():
             cmd.add_argument("sid", help="destination UUID")
             cmd.add_argument("message", help="text, or - for stdin")
             cmd.add_argument("--request-id")
+            cmd.add_argument("--follow-up-to")
+            cmd.add_argument("--steerable", action="store_true", default=None)
         if op in ("result", "abandon"):
             cmd.add_argument("request_id")
         if op == "result":

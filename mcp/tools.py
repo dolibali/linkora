@@ -48,11 +48,15 @@ def tools(allowed):
     add("list_sessions", "Find a session in another agent app by title or UUID. Includes pending requests.", opts)
     send = {**SEND, "notify": {**BOOL, "description":
             "Notify this session once on reply. Defaults wait to 0."}}
+    owner = {"steerable": {**BOOL, "description":
+             "Run this idle desktop thread via App Server for later follow-ups. No interactive approvals."}} if "codex" in names else {}
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
     add("create_session", "Start a new session in another agent app with one task. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
-    add("send_message", "Send a message, question, or task to another agent app's existing session. Use list_sessions if UUID unknown. No approvals or refused tasks.",
-        {"sid": STR, **send}, ("sid", "message"))
+    add("send_message", "Send to another agent's session. Independent tasks queue when busy. No approvals or refused tasks.",
+        {"sid": STR, **send, **owner, "follow_up_to": {**RID, "description":
+         "Amend a running request by ID. Use a fresh request_id. Shares its result and callback. No settings."}},
+        ("sid", "message"))
     add("get_result", "Read by request_id. Page with offset=next_offset. Check task success separately.",
         {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}},
         ("request_id",), read=True)
@@ -112,7 +116,12 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
         from core.store import pending
         from core.bridge import sessions
         return {**sessions(agent, history=True, **opts), "pending": pending(agent)}
-    if opts.pop("notify", False):
+    notify = opts.pop("notify", False)
+    if "follow_up_to" in opts:
+        if notify or "model" in opts or "effort" in opts or "steerable" in opts:
+            raise ValueError("follow_up_inherits_settings_and_callback")
+        return deliver(agent, name, opts)
+    if notify:
         from core.completion import check_origin, start_detached, watch
         origin = check_origin(agent, origin, name, opts.get("request_id"), caller)
         opts.setdefault("wait", 0)

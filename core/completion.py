@@ -86,7 +86,7 @@ def start_worker():
 
 
 def watch(origin, result, *, inline=False):
-    if result.get("replayed") or (result.get("status") not in ("pending", "running")
+    if result.get("replayed") or (result.get("status") not in ("pending", "running", "queued")
                                   and result.get("reason") != "awaiting_new_session"):
         return result
     rid = result["request_id"]
@@ -136,9 +136,12 @@ def worker(rid):
                 if first and job["task_state"] in ("done", "failed", "abandoned"):
                     data = {"status": job["task_state"]}
                 else:
-                    data = request(target, request_id=rid, wait=min(600, left), limit=1, wake_queued=first)
+                    data = request(target, request_id=rid, wait=min(600, left), limit=1)
                 first = False
                 status = data["status"]
+                if status == "queued":
+                    time.sleep(min(2, left))
+                    continue
                 if status in ("pending", "running") or data.get("reason") == "awaiting_new_session":
                     continue
                 if status not in ("done", "failed"):

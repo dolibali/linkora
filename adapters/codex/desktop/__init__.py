@@ -1,7 +1,5 @@
 """Codex desktop lifecycle and settings."""
 from pathlib import Path
-import subprocess
-import time
 import threading
 
 from urllib.parse import urlencode, quote
@@ -28,8 +26,9 @@ def draft(message="", cwd=None):
 
 
 class Codex(AppServer):
+    owned = False
     label = "Codex in ChatGPT Desktop"
-    capabilities = ("history", "models", "effort", "worktree")
+    capabilities = ("history", "models", "effort", "worktree", "queue", "follow_up")
     start_prefix = "start:"
     owns_first_turn = True
     slots = threading.BoundedSemaphore(4)
@@ -54,10 +53,12 @@ class Codex(AppServer):
         return {"models": self.models()}
 
     def start(self, ticket, stack, meta, marker, text, model, effort):
+        from ..common.steering import listen
         app = desktop()
         cold = ensure_app("chatgpt", app.path, app.binary)
         meta.update(self.create(meta["cwd"], model, effort))
         sid = meta["sid"]
+        control = stack.enter_context(listen(sid, marker))
         complete = ticket.arm(sid=sid)
         turn = self.first_turn(sid, text)
         owner = stack.pop_all()
@@ -66,7 +67,7 @@ class Codex(AppServer):
             status = "unknown"
             try:
                 with owner:
-                    status = self.finish(sid, turn, marker)
+                    status = self.finish(sid, turn, marker, control)
             except Exception:
                 pass  # Keep an uncertain turn recoverable by request ID.
             finally:
@@ -85,7 +86,8 @@ class Codex(AppServer):
                 open_app(app.path, link)
             except LaunchIssue:
                 meta["display"] = "open_link_manually"
-        return {"turn": turn, "status": "pending", "delivery": "accepted", "link": link}
+        return {"turn": turn, "status": "pending", "delivery": "accepted", "link": link,
+                "steerable": control is not None}
 
     def configure(self, stack, sid, cursor, model, effort):
         from adapters.gui import configure, desktop_operation
@@ -126,9 +128,6 @@ class Codex(AppServer):
         reply = self.exchange(sid, marker, rows[0]["id"] if rows else "", notice, 12)
         return "delivered" if reply.get("turn") else "queued"
 
-    def arm_queue_wake(self):
-        self.wake_at = time.monotonic() + 3
-
     def prepare(self, sid):
         self.observed = self.check_thread(sid)
         rows = self.turns(sid)["data"]
@@ -138,11 +137,25 @@ class Codex(AppServer):
         ensure_app("chatgpt", app.path, app.binary, f"codex://threads/{sid}")
         return rows[0]["id"] if rows else ""
 
-    def wake_queued(self, sid):
-        # The accepted message stays in the queue. A background deep link
-        # has no prompt, sends no input and needs no system-wide idle probe.
-        self.wake_at = None
-        try:
-            open_app(desktop().path, f"codex://threads/{sid}")
-        except (OSError, subprocess.SubprocessError, LaunchIssue):
-            pass  # Queue acceptance stands. Never retry the message.
+    def select_owner(self, db, sid, steerable):
+        # Desktop-owned threads keep their normal queue, permissions and tools.
+        self.require_owner = steerable is True
+        self.owned = steerable if steerable is not None else bool(db.execute(
+            "SELECT 1 FROM tickets WHERE agent='codex' AND sid=? AND digest LIKE 'start:%' "
+            "AND state='done' LIMIT 1", (sid,)).fetchone())
+
+    def exchange(self, sid, marker, cursor, text, wait):
+        if text and self.owned:
+            from ..common.steering import start_turn
+            data = start_turn(sid, marker, cursor, text, self.observed)
+            if data.get("reason") == "desktop_owns_thread" and self.require_owner:
+                return {**data, "steerable": False,
+                        "action": "For a separate queued task, use a new ID and omit steerable."}
+            if self.require_owner or data.get("reason") not in ("desktop_owns_thread", "steer_unavailable"):
+                if not wait or data["status"] != "pending":
+                    return data
+                return {**super().exchange(sid, marker, cursor, None, wait), "steerable": True}
+        result = super().exchange(sid, marker, cursor, text, wait)
+        if text and not self.ack_only:
+            result["steerable"] = False
+        return result

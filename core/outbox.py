@@ -1,0 +1,147 @@
+"""Bounded per-session FIFO. Only the one-shot worker holds the waiting prompt."""
+from contextlib import closing
+import json
+import re
+import sqlite3
+import time
+
+from adapters.registry import ADAPTERS, ledger
+from core.store import database
+
+TTL = 3600
+
+
+def expire(db, key, sid):
+    return db.execute("UPDATE tickets SET state='rejected' WHERE state='queued' AND agent=? AND sid=? "
+                      "AND created<=unixepoch()-?", (key, sid, TTL)).rowcount
+
+
+def wait_for_slot(db, row, wait):
+    end = time.monotonic() + wait
+    delay = .1
+    while row["state"] == "queued":
+        left = end - time.monotonic()
+        expired = row["created"] + TTL <= time.time()
+        if expired:
+            expire(db, row["agent"], row["sid"])
+        elif left <= 0:
+            break
+        else:
+            time.sleep(min(left, delay))
+            delay = min(delay * 2, 1)
+        row = db.execute("SELECT * FROM tickets WHERE id=?", (row["id"],)).fetchone()
+    return row, max(0, round(end - time.monotonic()))
+
+
+def enqueue(db, agent, sid, rid, digest, message, model, effort, steerable):
+    from core.completion import launch
+    key = ledger(agent)
+    expire(db, key, sid)
+    try:
+        inserted = db.execute(
+            "INSERT INTO tickets(id,agent,sid,digest,state) SELECT ?,?,?,?,'queued' WHERE "
+            "(SELECT count(*) FROM tickets WHERE agent=? AND sid=? AND state='queued') < 8",
+            (rid, key, sid, digest, key, sid)).rowcount
+    except sqlite3.IntegrityError:
+        raise ValueError("request_conflict") from None
+    if not inserted:
+        raise ValueError("queue_full")
+    try:
+        proc = launch("--queued", pipe=True)
+        with proc.stdout, proc.stdin:
+            json.dump([agent, rid, message, model, effort, steerable], proc.stdin)
+    except OSError:
+        db.execute("UPDATE tickets SET state='rejected' WHERE id=? AND state='queued'", (rid,))
+        raise ValueError("queue_worker_failed") from None
+    return {"request_id": rid, "status": "queued", "delivery": "waiting"}
+
+
+def run_queued(agent, rid, text, model, effort, steerable):
+    from core.bridge import request
+    with closing(database()) as db:
+        row = db.execute("SELECT * FROM tickets WHERE id=? AND agent=? AND state='queued'",
+                         (rid, ledger(agent))).fetchone()
+        if not row:
+            return
+        sid, deadline = row["sid"], row["created"] + TTL
+        delay = .2
+        try:
+            while (left := deadline - int(time.time())) > 0:
+                active = db.execute(
+                    "SELECT id,state FROM tickets WHERE agent=? AND sid=? AND state IN "
+                    "('pending','running','queued','unknown') ORDER BY state='queued',rowid",
+                    (row["agent"], sid)).fetchall()
+                if not any(r["id"] == rid for r in active):
+                    return
+                first = active[0]
+                if first["id"] == rid:
+                    try:
+                        request(agent, sid=sid, request_id=rid, message=text, wait=0, model=model,
+                                effort=effort, steerable=steerable, _dequeue=True)
+                        return
+                    except ValueError as exc:
+                        if str(exc) != "busy":
+                            raise
+                elif first["state"] != "queued" and active[1]["id"] == rid:
+                    # Only the head waiter needs to help an unwatched predecessor finish.
+                    if not db.execute(
+                            "SELECT 1 FROM notifications WHERE id=? AND state='watching' AND expires>unixepoch()",
+                            (first["id"],)).fetchone():
+                        result = request(agent, request_id=first["id"], wait=min(60, left), limit=1)
+                        if result["status"] == "unknown":
+                            return
+                        if result["status"] in ("done", "failed", "rejected", "abandoned"):
+                            continue
+                time.sleep(min(left, delay))
+                delay = min(2, delay * 1.6)
+        finally:
+            db.execute("UPDATE tickets SET state='rejected' WHERE id=? AND state='queued'", (rid,))
+
+
+def follow_up(db, agent, sid, rid, parent, message, digest):
+    if not isinstance(parent, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,48}", parent) or rid == parent:
+        raise ValueError("invalid_follow_up_to")
+    key = ledger(agent)
+    binding = f"follow:{parent}:{digest}"
+    original = db.execute("SELECT * FROM tickets WHERE id=? AND agent=? AND sid=?", (parent, key, sid)).fetchone()
+    if not original:
+        raise ValueError("follow_up_target_mismatch")
+    old = db.execute("SELECT * FROM tickets WHERE id=?", (rid,)).fetchone()
+    if old:
+        if old["digest"] != binding or old["agent"] != key or old["sid"] != sid:
+            raise ValueError("request_conflict")
+        return {**json.loads(old["cursor"]), "replayed": True}
+    if original["state"] not in ("pending", "running"):
+        raise ValueError("turn_not_active")
+    receipt = {"request_id": parent, "follow_up_id": rid, "status": "unknown", "delivery": "unconfirmed"}
+    try:
+        # Serialize supplements across MCP processes without locking other sessions during I/O.
+        if not db.execute(
+                "INSERT INTO tickets(id,agent,sid,digest,state,cursor) SELECT ?,?,?,?,'steering',? "
+                "WHERE NOT EXISTS (SELECT 1 FROM tickets WHERE agent=? AND sid=? AND state='steering' "
+                "AND created>unixepoch()-60)", (rid, key, sid, binding, json.dumps(receipt), key, sid)).rowcount:
+            raise ValueError("follow_up_busy")
+    except sqlite3.IntegrityError:
+        raise ValueError("request_conflict") from None
+    adapter = ADAPTERS[agent]
+    cursor = json.loads(original["cursor"])
+    updated = None
+    try:
+        if hasattr(adapter, "with_follow_up"):
+            candidate = json.dumps(adapter.with_follow_up(cursor, digest))
+            if not db.execute("UPDATE tickets SET cursor=? WHERE id=? AND cursor=? AND state IN ('running','pending')",
+                              (candidate, parent, original["cursor"])).rowcount:
+                raise ValueError("turn_changed")
+            updated = candidate
+        receipt.update(adapter.steer(sid, parent, cursor, message))
+    except json.JSONDecodeError:
+        receipt["reason"] = "steer_unconfirmed"
+    except ValueError as exc:
+        if updated:
+            db.execute("UPDATE tickets SET cursor=? WHERE id=? AND cursor=?", (original["cursor"], parent, updated))
+        receipt.update(status="rejected", delivery="not_sent", reason=str(exc)[:120])
+    except (RuntimeError, OSError, EOFError):
+        receipt["reason"] = "steer_unconfirmed"
+    finally:
+        db.execute("UPDATE tickets SET cursor=?,state='follow_up' WHERE id=?", (json.dumps(receipt), rid))
+    return receipt
