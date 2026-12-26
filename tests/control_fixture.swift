@@ -273,6 +273,20 @@ struct Test {
         fails("workspace_not_verified") { try View(items:approved,vision:true).verifyDraft(created) }
         created.trustWorktree = false
         fails("folder_confirmation_required") { _ = try prompt.trustButton(created) }
+        created.submit = true
+        try check(try prompt.trustButton(created).key == "trustworkspace", "normal_workspace")
+        for (agent, path) in [("claude_manager",checkout+"-other"), ("claude_manager","/"),
+                              ("claude_desktop",checkout), ("codex",checkout)] {
+            let other = Request(agent:agent, title:nil, model:nil, effort:nil, draft:text, cwd:path, submit:true)
+            fails("folder_confirmation_required") { _ = try prompt.trustButton(other) }
+        }
+        for i in [0,1,4,5,6] {
+            var incomplete = dialog
+            incomplete.remove(at:i)
+            fails("folder_confirmation_required") { _ = try View(items:incomplete,vision:true).trustButton(created) }
+        }
+        created.operation = "history"
+        fails("folder_confirmation_required") { _ = try prompt.trustButton(created) }
         print("Synthetic checks OK")
         let result = try recognize(image(text))
         let rendered = View(items:result, vision:true)

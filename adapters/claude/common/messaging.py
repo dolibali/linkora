@@ -238,22 +238,27 @@ def origin(req):
     return {"sid": candidates[0]["sessionId"]}
 
 
-def notify(req):
-    # The initiating Claude turn can still be running. Wait locally,
-    # never stealing focus or launching a second process for every status check.
-    sid = req["sid"]
-    rows = resolve(sid)
-    require(len(rows) == 1, "session_not_active")
-    initial = current = rows[0]
-    end = time.monotonic() + min(120, req["wait"])
+def wait_idle(initial, seconds, reason):
+    # Watch the same registered process locally, without restarting the guest CLI.
+    current = initial
+    end = time.monotonic() + seconds
     delay = .15
     while current.get("status") != "idle":
-        require(current.get("status") == "busy" and time.monotonic() < end, "caller_busy")
-        time.sleep(delay)
+        left = end - time.monotonic()
+        require(current.get("status") == "busy" and left > 0, reason)
+        time.sleep(min(left, delay))
         delay = min(2, delay * 1.6)
         current = json.loads((HOME / "sessions" / f"{initial['pid']}.json").read_bytes())
         require(all(current.get(k) == initial.get(k) for k in
                     ("pid", "procStart", "sessionId", "messagingSocketPath", "entrypoint")), "session_changed")
+    return current
+
+
+def notify(req):
+    sid = req["sid"]
+    rows = resolve(sid)
+    require(len(rows) == 1, "session_not_active")
+    current = wait_idle(rows[0], min(120, req["wait"]), "caller_busy")
     path = transcript(sid)
     return watch(path, dict(req, cursor=checkpoint(path), wait=12), current)
 
@@ -295,8 +300,11 @@ def watch(path, req, target):
                     if req.get("op") == "notify" and reply.started:
                         return {"status": "delivered"}
                     if reply.failure:
+                        action = ("A new human turn interrupted result tracking. Do not resend. New tasks can queue."
+                                  if reply.failure == "interleaved_turn" else
+                                  "Check the original Claude session. Do not automatically retry.")
                         return {"status": "failed", "reason": reply.failure, "delivery": "received",
-                                "action": "Check the original Claude session. Do not automatically retry."}
+                                "action": action}
                     if answer := reply.answer():
                         return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls,
                                 **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
@@ -359,11 +367,15 @@ def main(req):
             ok = result.returncode == 0 and result.stdout.strip() == req["base_commit"]
         return {"available": ok}
     if op == "sessions":
-        rows = [{"id": j["sessionId"], "name": j.get("name", ""), "state": j["status"]}
-                for j in resolve(None)]
-        if req.get("history"):
-            active = {r["id"] for r in rows}
-            rows.extend(r for r in history() if r["id"] not in active)
+        sid = req.get("sid")
+        try:
+            active = resolve(sid)
+        except subprocess.TimeoutExpired:
+            active = resolve(sid)  # One bounded retry, only for read-only discovery.
+        rows = [{"id": j["sessionId"], "name": j.get("name", ""), "state": j["status"]} for j in active]
+        if req.get("history") and not (sid and rows):
+            known = {r["id"] for r in rows}
+            rows.extend(r for r in history() if r["id"] not in known and (not sid or r["id"] == sid))
         return {"sessions": rows}
     if op == "origin":
         return origin(req)
@@ -389,7 +401,8 @@ def main(req):
         active = resolve(sid)
         if len(active) != 1:
             return {"inactive": True}
-        require(active[0].get("status") != "busy", "busy")
+        if active[0].get("status") == "busy":
+            wait_idle(active[0], min(30, req.get("wait", 0)), "busy")
         return {"cursor": checkpoint(transcript(sid))}
     path = transcript(sid)
     if op == "bind":

@@ -98,6 +98,29 @@ class TargetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"ambiguous_session_title"):
                 guest.restore_target(self.sid)
 
+    def test_uuid_lookup_avoids_history_and_unrelated_receipts(self):
+        active = {"sessionId":self.sid, "name":"target", "status":"busy"}
+        client = ClaudeManager(Mock())
+        client.call = lambda op, **kw: guest.main(dict(op=op, **kw))
+        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:client}), \
+                patch.object(guest,"resolve",return_value=[active]) as resolve, patch.object(guest,"history") as history:
+            db = store.database()
+            try:
+                store.reserve(db, "claude_manager", self.sid, "active1", "digest", [])
+                store.reserve(db, "claude_manager", str(uuid4()), "other01", "digest", [])
+            finally:
+                db.close()
+            data = invoke("claude_manager","list_sessions",dict(query=self.sid.upper()))
+            resolve.assert_called_once_with(self.sid)
+            history.assert_not_called()
+            self.assertEqual([r["request_id"] for r in data["pending"]], ["active1"])
+            self.assertEqual(data["sessions"][0]["id"], self.sid)
+            resolve.return_value = []
+            history.return_value = [dict(id=self.sid, name="target", state="inactive")]
+            self.assertEqual(invoke("claude_manager","list_sessions",dict(query=self.sid))["sessions"],
+                             history.return_value)
+            self.assertEqual(len(invoke("claude_manager","list_sessions",dict(query="target"))["pending"]), 2)
+
     def test_only_recovered_uuid_reaches_inbox(self):
         adapter = ClaudeManager(Mock())
         adapter.call = Mock(side_effect=[{"inactive": True},{"name":"test"},{"cursor":[1,2,3]},

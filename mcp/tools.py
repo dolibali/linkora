@@ -45,21 +45,23 @@ def tools(allowed):
     opts = {"query": STR}
     if any(a.can_wake for a in adapters):
         opts["wake"] = BOOL
-    add("list_sessions", "Find a session in another agent app by title or UUID. Includes pending requests.", opts)
+    add("list_sessions", "Find sessions by title or UUID. For task progress use get_result, not this list or the GUI.", opts)
     send = {**SEND, "notify": {**BOOL, "description":
-            "Notify this session once on reply. Defaults wait to 0."}}
+            "Prefer true for long tasks. Wait for one completion notice without polling. Defaults wait to 0."}}
     owner = {"steerable": {**BOOL, "description":
              "Run this idle desktop thread via App Server for later follow-ups. No interactive approvals."}} if "codex" in names else {}
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
     add("create_session", "Start a new session in another agent app with one task. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
-    add("send_message", "Send to another agent's session. Independent tasks queue when busy. No approvals or refused tasks.",
+    add("send_message", "Send to another agent's session. Amend active work with follow_up_to. Otherwise queue if busy. Omit unchanged model and effort. No approvals or refused tasks.",
         {"sid": STR, **send, **owner, "follow_up_to": {**RID, "description":
-         "Amend a running request by ID. Use a fresh request_id. Shares its result and callback. No settings."}},
+         "Original request_id. Use a fresh request_id for the amendment. Inherits result and callback. Omit settings and notify."}},
         ("sid", "message"))
-    add("get_result", "Read by request_id. Page with offset=next_offset. Check task success separately.",
-        {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}},
-        ("request_id",), read=True)
+    read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
+    if any(a.can_wake for a in adapters):
+        read["sid"] = {**STR, "description": "Only for recovery after manually sending the exact new draft."}
+    add("get_result", "Read by request_id. Prefer wait=120 over polling. Page with offset=next_offset. Verify task success.",
+        read, ("request_id",), read=True)
     return entries
 
 
@@ -113,23 +115,39 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
         with ADAPTERS[agent]() as client:
             return client.list_models()
     if name == "list_sessions":
+        from uuid import UUID
         from core.store import pending
         from core.bridge import sessions
-        return {**sessions(agent, history=True, **opts), "pending": pending(agent)}
+        query = opts.get("query", "").lower()
+        try:
+            sid = query if len(query) == 36 and str(UUID(query)) == query else None
+        except ValueError:
+            sid = None
+        return {**sessions(agent, history=True, sid=sid, **opts), "pending": pending(agent, sid)}
     notify = opts.pop("notify", False)
-    if "follow_up_to" in opts:
-        if notify or "model" in opts or "effort" in opts or "steerable" in opts:
-            raise ValueError("follow_up_inherits_settings_and_callback")
-        return deliver(agent, name, opts)
+    if "follow_up_to" in opts and (notify or "model" in opts or "effort" in opts or "steerable" in opts):
+        raise ValueError("follow_up_inherits_settings_and_callback. Omit model, effort, steerable and notify.")
     if notify:
         from core.completion import check_origin, start_detached, watch
         origin = check_origin(agent, origin, name, opts.get("request_id"), caller)
         opts.setdefault("wait", 0)
         if name == "create_session" and getattr(ADAPTERS[agent], "owns_first_turn", False):
-            return start_detached(agent, origin, opts)
+            result = start_detached(agent, origin, opts)
+        else:
+            result = watch(origin, deliver(agent, name, opts))
+    else:
         result = deliver(agent, name, opts)
-        return watch(origin, result)
-    return deliver(agent, name, opts)
+    status = result.get("status")
+    if status in ("queued", "pending", "running"):
+        if result.get("follow_up_id"):
+            result.setdefault("action", "Shares the original result and callback. Do not resend.")
+        elif result.get("notification") in ("watching", "sending"):
+            result["action"] = "Wait for one completion notice. No polling."
+        elif status == "queued" or opts.get("wait", 0) < 30:
+            result.setdefault("action", "Use get_result with this request_id and wait=120.")
+        if status == "queued":
+            result["action"] = "Queued separately. Do not repeat via UI. " + result["action"]
+    return result
 
 
 def deliver(agent, name, opts):

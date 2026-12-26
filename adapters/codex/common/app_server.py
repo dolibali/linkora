@@ -176,10 +176,10 @@ class AppServer:
             return self.saved(sid, turn, marker)["status"]
         return "unknown"
 
-    def sessions(self, *, history=True, wake=False):
+    def sessions(self, *, history=True, wake=False, sid=None):
         rows = self.rpc("thread/list", limit=100, archived=False)["data"]
         return [{"id": j["id"], "name": j.get("name") or "(untitled)"}
-                for j in rows if self.supports(j)]
+                for j in rows if self.supports(j) and (not sid or j["id"] == sid)]
 
     @staticmethod
     def supports(j):

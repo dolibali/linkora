@@ -1,12 +1,12 @@
 """Claude Desktop Code operations. Transport and app lifecycle belong to the target."""
 from contextlib import AbstractContextManager
-import hashlib
 import threading
 import time
 
 from core.errors import LaunchIssue
 from platforms.macos.process import launch_lock
 from .deeplink import code_link
+from .transcript import draft_digests
 
 
 class DesktopAdapter(AbstractContextManager):
@@ -71,15 +71,18 @@ class DesktopAdapter(AbstractContextManager):
                 raise issue("gui_busy")
             self.draft(text, meta.get("cwd"), meta.get("base_commit"))
             meta.update(model=model, effort=effort)
-            ticket.arm(cursor={"digest": hashlib.sha256(text.encode()).hexdigest(),
+            ticket.arm(cursor={"digest": draft_digests(text),
                                "cwd": meta.get("cwd"), "before": [r["id"] for r in rows]})
             try:
                 meta["settings_checked_by"] = controls(self.target, draft=text, cwd=meta.get("cwd"),
                     model=model, effort=effort, submit=True, trust_worktree=trust, idle=idle)
-            except LaunchIssue:
+            except LaunchIssue as exc:
                 # The helper reports a block only before the single submission.
                 ticket.attempted = False
                 meta["draft_open_requested"] = True
+                if str(exc) == "folder_confirmation_required":
+                    exc.action = ("Workspace confirmation could not be verified. Do not open another draft. "
+                                  "After manual submission, use get_result with this request_id and the new sid.")
                 raise
             except Exception:
                 pass  # An uncertain submission is resolved by its marked first turn.
@@ -112,15 +115,15 @@ class DesktopAdapter(AbstractContextManager):
         self.runtime.unique_account()
         return configure(self.target, self, sid, cursor, model, effort)
 
-    def sessions(self, *, wake=False, history=False):
+    def sessions(self, *, wake=False, history=False, sid=None):
         if wake:
             self.ready("desktop")
         else:
             self.runtime.ensure()
-        return self.call("sessions", history=history)["sessions"]
+        return self.call("sessions", history=history, sid=sid)["sessions"]
 
-    def prepare(self, sid):
-        info = self.ready("prepare", sid=sid)
+    def prepare(self, sid, *, idle_wait=0):
+        info = self.ready("prepare", sid=sid, **({"wait": idle_wait} if idle_wait else {}))
         if not info.get("inactive"):
             return info["cursor"]
         # Recovery never types a prompt or sends by title. Only the exact UUID

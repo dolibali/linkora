@@ -97,6 +97,14 @@ class Reply:
                 require(not self.started, "duplicate_prompt")
                 self._start(j)
             elif self.started and (not j.get("isMeta") or j.get("turnOrigin") == "peer"):
+                # "Send now" can start another human turn before the stop hook.
+                # The original prompt was received. Its answer is no longer attributable.
+                other = j.get("turnPromptId")
+                if (j.get("turnOrigin") == "human" and isinstance(other, str) and other.strip()
+                        and isinstance(self.turn_prompt_id, str) and self.turn_prompt_id.strip()
+                        and self.turn_prompt_id != other):
+                    self.failure = "interleaved_turn"
+                    return
                 raise ValueError("interleaved_turn")
             return
         if not self.started:
@@ -170,6 +178,16 @@ def first_prompt(content):
     return text
 
 
+def draft_digests(text):
+    # Some Desktop versions narrow these four punctuation marks on submission.
+    # Accept only a complete known rendering. Never change the text we send.
+    exact = hashlib.sha256(text.encode()).hexdigest()
+    rendered = text.translate(str.maketrans("，；（）", ",;()"))
+    if rendered == text:
+        return exact
+    return [exact, hashlib.sha256(rendered.encode()).hexdigest()]
+
+
 def bind_draft(path, sid, digest, cwd):
     # The caller explicitly supplies one session ID. Never scan other chats for the marker.
     with path.open("rb") as f:
@@ -182,10 +200,15 @@ def bind_draft(path, sid, digest, cwd):
             content = first_prompt(row["message"]["content"])
             if local_setting(row, content):
                 continue
+            actual = hashlib.sha256(content.encode()).hexdigest()
+            matches = actual in digest if isinstance(digest, list) else actual == digest
+            if not matches and isinstance(digest, str) and not content.isascii():
+                # Older tickets have only the original hash. Check the exact inverse.
+                wide = content.translate(str.maketrans(",;()", "，；（）"))
+                matches = wide != content and hashlib.sha256(wide.encode()).hexdigest() == digest
             require(row.get("sessionId") == sid and row.get("entrypoint") == "claude-desktop"
                     and row.get("turnOrigin") in (None, "human", "user")
                     and (not cwd or row.get("cwd") == cwd)
-                    and hashlib.sha256(content.encode()).hexdigest() == digest,
-                    "draft_identity_mismatch")
-            return {"cursor": checkpoint(path)[:2] + [0, {"composer": digest}]}
+                    and matches, "draft_identity_mismatch")
+            return {"cursor": checkpoint(path)[:2] + [0, {"composer": actual}]}
     raise ValueError("draft_not_sent_yet")

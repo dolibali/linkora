@@ -18,6 +18,13 @@ struct Request: Decodable {
     var native: Bool { agent == "claude_desktop" }
     var claude: Bool { managed || native }
     var managed: Bool { agent == "claude_manager" }
+    // Only the new-session flow supplies a guest-verified cwd. Previews
+    // retain the narrower exception for a worktree just created by Linkora.
+    var mayConfirmWorkspace: Bool {
+        guard managed, operation == nil, title == nil, let draft, let cwd,
+              cwd.hasPrefix("/"), cwd != "/", !cwd.contains(where: { $0.isNewline }) else { return false }
+        return trustWorktree == true || (submit == true && !draft.isEmpty)
+    }
 
     func applicationPath() throws -> String {
         guard let root = appPath, root.hasPrefix("/"), let bundle = Bundle(path:root),
@@ -147,13 +154,10 @@ struct View {
         items.contains { $0.key.contains("trustthisworkspace") || $0.key == "trustworkspace" }
     }
 
-    // The host sets trustWorktree only for a checkout created for this request.
     // Match all path lines in the dialog, preserving case, spaces and punctuation.
     func trustButton(_ request: Request) throws -> Item {
         let reason = "folder_confirmation_required"
-        guard vision, request.managed, request.trustWorktree == true, request.title == nil,
-              request.draft != nil, let path = request.cwd, path.hasPrefix("/"),
-              !path.contains(where: { $0.isNewline }) else { throw Block(reason) }
+        guard vision, request.mayConfirmWorkspace, let path = request.cwd else { throw Block(reason) }
         let title = try single(items.filter { $0.key == "trustthisworkspace" }, reason)
         let yes = try single(items.filter { $0.key == "trustworkspace" }, reason)
         let no = try single(items.filter { $0.key == "cancel" && abs($0.box.midY - yes.box.midY) < 0.012 },reason)
@@ -165,6 +169,29 @@ struct View {
               let first = column.firstIndex(where: { $0.text.hasPrefix("/") }),
               column[first...].dropLast().map({ $0.text }).joined() == path else { throw Block(reason) }
         return yes
+    }
+
+    // A dense draft behind the modal can hide its buttons from full-window OCR.
+    // Re-read only the row below the guide from the same frame. Click targets
+    // still come from recognized labels and must pass trustButton's full checks.
+    func recoverTrustButtons(_ image: CGImage) throws -> View {
+        let keys = ["cancel", "trustworkspace"].filter { key in !items.contains { $0.key == key } }
+        guard !keys.isEmpty,
+              let title = try? single(items.filter { $0.key == "trustthisworkspace" }, "title"),
+              let guide = try? single(items.filter { $0.key.hasPrefix("readoursecurityguide") &&
+                  abs($0.box.minX - title.box.minX) < 0.012 && $0.box.minY > title.box.maxY }, "guide")
+        else { return self }
+        let scale = CGAffineTransform(scaleX: CGFloat(image.width), y: CGFloat(image.height))
+        let h = max(title.box.height, guide.box.height)
+        let row = CGRect(x: title.box.minX, y: guide.box.maxY, width: 1 - 2 * title.box.minX, height: 5 * h)
+        let pixels = row.applying(scale).integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard row.width > 0, !pixels.isEmpty, let crop = image.cropping(to: pixels) else { return self }
+        let buttons = try recognize(crop).filter { keys.contains($0.key) }.map { item in
+            let rect = item.box.applying(CGAffineTransform(scaleX: pixels.width, y: pixels.height))
+                .offsetBy(dx: pixels.minX, dy: pixels.minY)
+            return Item(text: item.text, box: rect.applying(scale.inverted()))
+        }
+        return View(items: items + buttons, vision: vision)
     }
 
     func safety(preview: Bool = false, inspectTrust: Bool = false) throws {
@@ -500,7 +527,10 @@ final class Controls {
                 }
             }
         }
-        let view = View(items: items, vision: true)
+        var view = View(items: items, vision: true)
+        if inspectTrust && req.mayConfirmWorkspace && view.hasWorkspacePrompt {
+            view = try view.recoverTrustButtons(image)
+        }
         try guardWindow()
         try view.safety(preview: req.preview || req.operation != nil, inspectTrust: inspectTrust)
         return view
@@ -580,7 +610,7 @@ final class Controls {
             idle = try await DesktopIdle.wait()
         }
         // Deep links can return before their new window is ready. Never repeat a trust click.
-        var mayTrust = req.trustWorktree == true && !trustAttempted
+        var mayTrust = req.mayConfirmWorkspace && !trustAttempted
         let deadline = ContinuousClock.now + .seconds(12)
         for attempt in 0...16 {
             do {
@@ -627,10 +657,17 @@ final class Controls {
                     trustAttempted = true
                     view = try await ui.press(button)
                 }
-                if req.title == nil { view = try await ui.verifiedDraft(view) }
+                if req.title == nil {
+                    do {
+                        view = try await ui.verifiedDraft(view)
+                    } catch let e as Block where mayTrust && e.reason == "folder_confirmation_required" {
+                        // The prompt can appear between the initial capture and the draft readback.
+                        throw Block("draft_not_verified")
+                    }
+                }
                 return (ui, view)
             } catch let e as Block {
-                let settling = !mayTrust && req.trustWorktree == true && e.reason == "folder_confirmation_required"
+                let settling = trustAttempted && e.reason == "folder_confirmation_required"
                 let retryRead = ["draft_not_verified","draft_caret_visible","draft_extra_text","draft_marker_missing",
                     "target_not_visible","model_control_unavailable","workspace_not_verified","window_changed"]
                 let caret = e.reason == "draft_caret_visible"

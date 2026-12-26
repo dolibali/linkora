@@ -1,6 +1,7 @@
 """Codex desktop lifecycle and settings."""
 from pathlib import Path
 import threading
+import time
 
 from urllib.parse import urlencode, quote
 
@@ -128,11 +129,20 @@ class Codex(AppServer):
         reply = self.exchange(sid, marker, rows[0]["id"] if rows else "", notice, 12)
         return "delivered" if reply.get("turn") else "queued"
 
-    def prepare(self, sid):
+    def prepare(self, sid, *, idle_wait=0):
         self.observed = self.check_thread(sid)
         rows = self.turns(sid)["data"]
         if rows and rows[0]["status"] == "inProgress":
-            raise ValueError("busy")
+            deadline = time.monotonic() + idle_wait
+            delay = .25
+            while rows and rows[0]["status"] == "inProgress":
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ValueError("busy")
+                time.sleep(min(left, delay))
+                delay = min(2, delay * 2)
+                rows = self.turns(sid)["data"]
+            self.observed = self.check_thread(sid)
         app = desktop()
         ensure_app("chatgpt", app.path, app.binary, f"codex://threads/{sid}")
         return rows[0]["id"] if rows else ""
@@ -146,12 +156,12 @@ class Codex(AppServer):
 
     def exchange(self, sid, marker, cursor, text, wait):
         if text and self.owned:
-            from ..common.steering import start_turn
+            from ..common.steering import queue_hint, start_turn
             data = start_turn(sid, marker, cursor, text, self.observed)
-            if data.get("reason") == "desktop_owns_thread" and self.require_owner:
-                return {**data, "steerable": False,
-                        "action": "For a separate queued task, use a new ID and omit steerable."}
-            if self.require_owner or data.get("reason") not in ("desktop_owns_thread", "steer_unavailable"):
+            if data.get("delivery") == "not_sent" and data.get("reason") in ("desktop_owns_thread", "steer_unavailable"):
+                if self.require_owner:
+                    return queue_hint(data["reason"])
+            else:
                 if not wait or data["status"] != "pending":
                     return data
                 return {**super().exchange(sid, marker, cursor, None, wait), "steerable": True}

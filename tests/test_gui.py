@@ -159,6 +159,40 @@ class GUITests(unittest.TestCase):
         self.attach.assert_not_called()
         self.read.assert_not_called()
 
+    def test_blocked_draft_can_bind_only_after_explicit_manual_submission(self):
+        self.controls.side_effect = gui.issue("folder_confirmation_required")
+        data = self.create(cwd=str(self.root))
+        self.assertIn("get_result", data["action"])
+        self.assertEqual(self.result()["status"], "rejected")
+        with patch.object(ClaudeManager, "bind", return_value=[1, 2, 0, "draft"]) as bind:
+            with self.assertRaisesRegex(ValueError, "preexisting_session"):
+                self.result(sid=self.sid)
+            bind.assert_not_called()
+            bind.side_effect = ValueError("draft_identity_mismatch")
+            with self.assertRaisesRegex(ValueError, "draft_identity_mismatch"):
+                self.result(sid=self.new)
+            bind.side_effect = None
+            self.assertEqual(self.result(sid=self.new)["text"], "OK")
+            self.assertEqual(bind.call_args.args, (self.new, dict(cwd=str(self.root.resolve()),
+                             digest=transcript.draft_digests(self.args["message"]))))
+            self.assertEqual(self.result()["status"], "done")
+        self.attach.assert_not_called()
+        self.draft.assert_called_once()
+        self.controls.assert_called_once()
+
+    def test_discovery_retries_only_timeout_once(self):
+        timeout = subprocess.TimeoutExpired("agents", 6)
+        with patch.object(guest, "resolve", side_effect=[timeout, []]) as discover:
+            self.assertEqual(guest.main(dict(op="sessions")), {"sessions": []})
+            self.assertEqual(discover.call_count, 2)
+        with patch.object(guest, "resolve", side_effect=timeout) as discover:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                guest.main(dict(op="sessions"))
+            self.assertEqual(discover.call_count, 2)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                guest.main(dict(op="prepare", sid=self.new))
+            self.assertEqual(discover.call_count, 3)
+
     def test_timeout_after_submit_no_retry(self):
         self.controls.side_effect = RuntimeError("desktop_submit_unconfirmed")
         self.attach.side_effect = [{"reason":"awaiting_new_session"}, self.attach.return_value]
@@ -273,6 +307,25 @@ class GUITests(unittest.TestCase):
                 patch.object(guest,"transcript",return_value=path):
             self.assertEqual(guest.submitted(dict(match,wait=0))["sid"], self.new)
             self.assertEqual(guest.submitted(dict(match,wait=0,digest="bad"))["reason"],"draft_identity_mismatch")
+
+    def test_desktop_narrowed_punctuation_preserves_full_message_binding(self):
+        path = self.root / "fixture"
+        text, rendered = "检查（原文），确认；完成。", "检查(原文),确认;完成。"
+        digest = transcript.draft_digests(text)
+        row = dict(type="user", uuid="a", turnOrigin="human", sessionId=self.new,
+                   entrypoint="claude-desktop", cwd="/project")
+        for body in (text, rendered):
+            path.write_text(json.dumps(dict(row, message={"content":body}))+"\n")
+            for key in [digest, digest[0]]:
+                cursor = transcript.bind_draft(path, self.new, key, "/project")["cursor"]
+                req = dict(op="result", sid=self.new, marker="", cursor=cursor, wait=0)
+                self.assertEqual(guest.watch(path, req, None)["status"], "running")
+            with self.assertRaisesRegex(ValueError, "identity_mismatch"):
+                transcript.bind_draft(path, self.new, digest, "/elsewhere")
+        for wrong in (rendered+" ", rendered.replace("确认","修改"), rendered.replace(";", "；")):
+            path.write_text(json.dumps(dict(row,message={"content":wrong}))+"\n")
+            with self.assertRaisesRegex(ValueError, "identity_mismatch"):
+                transcript.bind_draft(path, self.new, digest, "/project")
 
     def test_desktop_lock_busy(self):
         with gui.desktop_operation():

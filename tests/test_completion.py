@@ -52,7 +52,9 @@ class CompletionTests(unittest.TestCase):
         self.launch.assert_not_called()
 
     def test_only_original_thread_wakes_once_and_no_reply_is_forwarded(self):
-        self.assertEqual(self.send_async()["notification"], "watching")
+        first = self.send_async()
+        self.assertEqual(first["notification"], "watching")
+        self.assertIn("No polling", first["action"])
         self.assertEqual(self.send.call_args.args[-1], 0)
         self.send.return_value = {"status":"done", "text":"sensitive reply"}
         self.codex.turns.return_value = {"data":[{"id":"prev", "status":"inProgress"}]}

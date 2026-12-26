@@ -65,6 +65,94 @@ class OutboxTests(unittest.TestCase):
         self.assertFalse(store.pending("claude_manager"))
         self.exchange.assert_not_called()
 
+    def test_only_one_read_can_unblock_a_legacy_unknown(self):
+        self.send("task001")
+        self.db.execute("UPDATE tickets SET state='unknown'")
+        self.exchange.return_value = {"status":"unknown"}
+        blocked = self.send("task002")
+        self.assertEqual((blocked["delivery"], blocked["blocked_by"]), ("not_sent", "task001"))
+        self.assertIn("get_result", blocked["action"])
+        self.assertIsNone(self.exchange.call_args.args[3])
+        self.launch.assert_not_called()
+        self.exchange.return_value = {"status":"failed", "reason":"interleaved_turn", "delivery":"received"}
+        self.prepare.side_effect = ValueError("busy")
+        data = invoke("claude_manager", "send_message", dict(sid=self.sid, message="body-task002", request_id="task002"))
+        self.assertEqual(data["status"], "queued")
+        self.assertIn("Do not repeat", data["action"])
+        self.assertIn("wait=120", data["action"])
+        self.launch.assert_called_once()
+        self.prepare.side_effect = None
+        self.exchange.return_value = {"status":"pending"}
+        self.drain("task002")
+        self.assertEqual(self.prepare.call_args.kwargs["idle_wait"], 30)
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-task001", None, None, "body-task002"])
+
+    def test_cancelled_during_idle_wait_cannot_change_settings_or_send(self):
+        self.prepare.side_effect = ValueError("busy")
+        self.send("queued1", effort="low")
+        def cancel(sid, idle_wait):
+            store.abandon("claude_manager", "queued1")
+            return [1, 2, 3]
+        self.prepare.side_effect = cancel
+        with patch.object(ClaudeManager, "configure") as configure:
+            with self.assertRaisesRegex(ValueError, "queue_cancelled"):
+                outbox.run_queued("claude_manager", "queued1", "body-queued1", None, "low", None)
+            configure.assert_not_called()
+        self.exchange.assert_not_called()
+
+    def test_guest_wait_keeps_the_same_session_and_uses_one_discovery(self):
+        folder = store.STATE / "sessions"
+        folder.mkdir()
+        state = folder / "404.json"
+        busy = dict(pid=404, procStart=11, sessionId=self.sid, status="busy", entrypoint="claude-desktop")
+        with patch.object(messaging, "HOME", store.STATE), patch.object(messaging.time, "sleep"), \
+                patch.object(messaging, "resolve", return_value=[busy]) as resolve, \
+                patch.object(messaging, "transcript", return_value=state):
+            state.write_text(json.dumps(dict(busy,status="idle")))
+            req = dict(sid=self.sid, op="prepare", wait=30)
+            self.assertIn("cursor", messaging.main(req))
+            resolve.assert_called_once()
+            state.write_text(json.dumps(dict(busy,status="idle",sessionId=str(uuid4()))))
+            with self.assertRaisesRegex(ValueError, "session_changed"):
+                messaging.main(req)
+            with self.assertRaisesRegex(ValueError, "busy"):
+                messaging.main(dict(req,wait=0))
+
+    def test_codex_wait_reuses_the_connection(self):
+        client = Codex()
+        client.check_thread = Mock(return_value={"id": self.sid})
+        client.turns = Mock(side_effect=[{"data":[{"status":"inProgress"}]}]*2 +
+                            [{"data":[{"id":"latest","status":"completed"}]}])
+        with patch("adapters.codex.desktop.desktop"), patch("adapters.codex.desktop.ensure_app") as ensure, \
+                patch("time.sleep"):
+            with self.assertRaisesRegex(ValueError, "busy"):
+                client.prepare(self.sid)
+            ensure.assert_not_called()
+            self.assertEqual(client.prepare(self.sid, idle_wait=30), "latest")
+            ensure.assert_called_once()
+
+    def test_new_manual_turn_ends_tracking_without_attributing_its_answer(self):
+        path = store.STATE / "transcript"
+        path.touch()
+        req = dict(op="result", marker="", sid=self.sid, wait=0,
+                   cursor=messaging.checkpoint(path)+[{"peer":hashlib.sha256(b"task").hexdigest()}])
+        base = dict(type="user", sessionId=self.sid, entrypoint="claude-desktop")
+        original = dict(base, uuid="one", turnOrigin="peer", turnPromptId="A", message={"content":"task"})
+        prompt = dict(base, uuid="two", turnOrigin="human", turnPromptId="B", message={"content":"new"})
+        def read(*events):
+            path.write_text("".join(json.dumps(r)+"\n" for r in events))
+            return messaging.watch(path, req, None)
+        interrupted = read(original, prompt, dict(base, uuid="three", type="assistant",
+                           message={"id":"wrong", "stop_reason":"end_turn", "content":"other answer"}),
+                           dict(base, uuid="four", type="system", subtype="stop_hook_summary"))
+        self.assertEqual((interrupted["status"], interrupted["reason"], interrupted["delivery"]),
+                         ("failed", "interleaved_turn", "received"))
+        self.assertNotIn("text", interrupted)
+        for events in [(prompt,), (original,dict(prompt,isCompactSummary=True)),
+                       (original,dict(prompt,turnPromptId="A")), (original,dict(prompt,turnPromptId=None))]:
+            with self.assertRaisesRegex(ValueError, "interleaved_turn"):
+                read(*events)
+
     def test_follow_up_shares_only_the_original_callback(self):
         source = "codex:" + str(uuid4())
         completion.watch(source, self.send("parent1"))
@@ -115,6 +203,17 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(result["status"], "pending")
         self.assertNotIn("text", result)
 
+    def test_stale_reader_cannot_fail_an_amended_request(self):
+        self.send("parent1")
+        def read(*args):
+            self.send("amend01", follow_up_to="parent1")
+            return {"status":"failed", "reason":"interleaved_turn"}
+        self.exchange.side_effect = read
+        with patch.object(ClaudeManager, "steer", return_value={"status":"pending"}):
+            data = bridge.request("claude_manager", request_id="parent1", wait=0)
+        self.assertEqual(data["status"], "pending")
+        self.assertNotIn("reason", data)
+
     def test_steer_reaches_only_the_original_writer(self):
         rpc = Mock(return_value={"turnId": "turn1"})
         with steering.listen(self.sid, "[linkora:parent1]") as server, ThreadPoolExecutor(1) as pool:
@@ -124,8 +223,20 @@ class OutboxTests(unittest.TestCase):
             job.result()
         rpc.assert_called_once_with("turn/steer", threadId=self.sid, expectedTurnId="turn1",
                                     input=[{"type": "text", "text": "edit", "text_elements": []}])
-        with self.assertRaisesRegex(ValueError, "owner_unavailable"):
-            steering.steer(self.sid, "parent1", "", "edit")
+        self.assertEqual(steering.steer(self.sid, "parent1", "", "edit")["reason"], "steer_owner_unavailable")
+
+    def test_unavailable_steering_explains_queue_without_resending(self):
+        store.reserve(self.db, "codex", self.sid, "parent1", "original", "")
+        args = dict(sid=self.sid, follow_up_to="parent1", request_id="amend01", message="update")
+        result = invoke("codex", "send_message", args)
+        self.assertEqual((result["status"], result["delivery"], result["steerable"]), ("rejected", "not_sent", False))
+        for field in ("send_message", "target", "sid", "message", "fresh request_id", "omit follow_up_to and steerable"):
+            self.assertIn(field, result["action"])
+        self.assertEqual(invoke("codex", "send_message", args), {**result, "replayed": True})
+        self.launch.assert_not_called()
+        queued = invoke("codex", "send_message", dict(sid=self.sid, request_id="queue01", message="update"))
+        self.assertEqual(queued["status"], "queued")
+        self.launch.assert_called_once()
 
     def test_desktop_writer_fallback_only_before_send(self):
         client = Codex()
@@ -134,7 +245,9 @@ class OutboxTests(unittest.TestCase):
                 "reason": "desktop_owns_thread", "delivery": "not_sent"}) as start, \
                 patch("adapters.codex.common.app_server.AppServer.exchange", return_value={"status": "pending"}) as queue:
             client.require_owner = True
-            self.assertEqual(client.exchange(self.sid, "marker", "", "task", 0)["delivery"], "not_sent")
+            result = client.exchange(self.sid, "marker", "", "task", 0)
+            self.assertEqual(result["delivery"], "not_sent")
+            self.assertIn("send_message", result["action"])
             queue.assert_not_called()
             client.require_owner = False
             self.assertFalse(client.exchange(self.sid, "marker", "", "task", 0)["steerable"])

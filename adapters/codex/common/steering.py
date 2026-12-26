@@ -7,6 +7,13 @@ import socket
 from core import store
 
 
+def queue_hint(reason):
+    return {"status": "rejected", "reason": reason, "delivery": "not_sent", "steerable": False,
+            "action": "This session cannot be steered right now. To queue a separate task, call "
+                      "send_message with the same target, sid and message, a fresh request_id, "
+                      "and omit follow_up_to and steerable. It starts immediately if idle."}
+
+
 def start_turn(sid, marker, previous, text, observed):
     from core.completion import launch
     proc = launch("--resume", pipe=True)
@@ -73,7 +80,7 @@ def steer(sid, parent, cursor, message):
         try:
             client.connect(str(path))
         except OSError:
-            raise ValueError("steer_owner_unavailable") from None
+            return queue_hint("steer_owner_unavailable")
         client.sendall(message.encode())
         client.shutdown(socket.SHUT_WR)
         reply = client.recv(32)

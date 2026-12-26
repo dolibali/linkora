@@ -36,5 +36,8 @@ class ClaudeManager(DesktopAdapter):
         if "rejected" in data:
             raise ValueError(data["rejected"])
         if "error" in data:
+            if op == "sessions" and data["error"] == "TimeoutExpired":
+                raise LaunchIssue("discovery", "session_list_timeout",
+                                  "Session discovery timed out twice. Retry when the desktop is ready.")
             raise RuntimeError("guest_" + data["error"])
         return data

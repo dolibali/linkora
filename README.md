@@ -51,9 +51,12 @@ For short tasks, set `wait` in seconds. For a longer task, pass `notify=true` an
 
 **If delivery is uncertain, keep the original request ID.** Read the result instead of submitting the task again. A `done` result means a final reply arrived. Check the reply and any claimed changes separately.
 
+A `queued` receipt means the task is already waiting. Do not send it again through the UI. If steering is unsupported and `delivery=not_sent`, call `send_message` with the same target, session and message, a new request ID and no `follow_up_to` or `steerable`. Reconnect the MCP client after updating if those fields are missing.
+
 ## Before enabling desktop access
 
 - Register only trusted clients. A task can run tools with the destination session's permissions. Review requests for credentials, approvals, or changes to your system yourself.
+- For Claude Manager, `create_session` automatically trusts the selected directory or new worktree when the guest and the workspace dialog match its full path. Choose only directories where Claude may read, write and run files. Other approvals stay manual.
 - Some operations need macOS Accessibility. Manager's image-based controls can also require Screen Recording and briefly use the clipboard. Clipboard history tools may retain copied text.
 - Keep `.state/` private. It contains local request metadata, paths and session identifiers. Client transcripts may retain full messages. Avoid secrets in prompts, logs and issue reports.
 - This is an independent integration. Some features depend on client-specific session formats and UI behavior. Recheck compatibility after upgrades and follow the terms of each service.

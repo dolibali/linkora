@@ -5,18 +5,19 @@ import json
 import re
 import secrets
 import sqlite3
+import time
 from uuid import UUID
 
 from adapters.registry import ADAPTERS, TARGETS, ledger
-from core.store import database, notification, reserve
+from core.store import QUEUE_TTL, database, notification, reserve
 from core.errors import LaunchIssue
 
 
-def sessions(agent, query="", *, wake=False, history=False):
+def sessions(agent, query="", *, wake=False, history=False, sid=None):
     if wake and not TARGETS[agent].can_wake:
         raise ValueError("unsupported_wake_target")
     with ADAPTERS[agent]() as a:
-        rows = a.sessions(wake=wake, history=history) if wake or history else a.sessions()
+        rows = a.sessions(wake=wake, history=history, sid=sid) if wake or history or sid else a.sessions()
         matches = [r for r in rows
                    if query.casefold() in ((r.get("name") or "") + " " + r["id"]).casefold()]
     return {"sessions": matches[:12], "more": len(matches) > 12}
@@ -52,7 +53,7 @@ def bind_new(db, agent, old, sid, wait=0):
             cursor = a.bind(sid, dict(digest=match["digest"], cwd=match["cwd"]))
     try:
         updated = db.execute("UPDATE tickets SET sid=?,cursor=?,state='pending' WHERE id=? AND sid IS NULL "
-                             "AND state IN ('needs_ui','unknown')", (sid, json.dumps(cursor), old["id"]))
+                             "AND state=?", (sid, json.dumps(cursor), old["id"], old["state"]))
     except sqlite3.IntegrityError:
         raise ValueError("session_busy_check_pending") from None
     row = db.execute("SELECT * FROM tickets WHERE id=?", (old["id"],)).fetchone()
@@ -112,13 +113,18 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
         if _dequeue:
             if not old or old["state"] != "queued" or old["sid"] != sid or old["digest"] != digest or old["agent"] != ledger(agent):
                 raise ValueError("queue_cancelled")
+            deadline = old["created"] + QUEUE_TTL
             old = None
         replay = old and message is not None
         if old:
             if old["agent"] != ledger(agent) or (message is not None and (
                     old["sid"] != sid or old["digest"] != digest)):
                 raise ValueError("request_conflict")
-            if old["sid"] is None and old["state"] in ("needs_ui", "unknown"):
+            # A blocked composer can be submitted manually. Only an explicit
+            # new sid plus the saved first-prompt and directory checks can bind it.
+            manual = (old["state"] == "rejected" and sid and old["cursor"]
+                      and old["digest"].startswith("auto:start:") and message is None)
+            if old["sid"] is None and (old["state"] in ("needs_ui", "unknown") or manual):
                 if not sid and old["state"] == "needs_ui":
                     return {"request_id": request_id, "status": "needs_ui",
                             "action": "After sending the draft, supply its new sid. Do not resend."}
@@ -137,12 +143,25 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             message = None  # idempotent retry: read only
         elif message is None:
             raise ValueError("unknown_request")
-        elif not _dequeue and (active := db.execute("SELECT state FROM tickets WHERE agent=? AND sid=? "
-                "AND state IN ('pending','running','unknown','queued') ORDER BY state='unknown' DESC LIMIT 1",
-                (ledger(agent), sid)).fetchone()):
-            if can_queue and active["state"] != "unknown":
+        elif not _dequeue:
+            key = ledger(agent)
+            def head():
+                return db.execute("SELECT id,state FROM tickets WHERE agent=? AND sid=? "
+                                  "AND state IN ('pending','running','unknown','queued') "
+                                  "ORDER BY state='queued',rowid LIMIT 1", (key, sid)).fetchone()
+            active = head()
+            if can_queue and active and active["state"] == "unknown":
+                # Recover an older ambiguous receipt once, read-only. No replay.
+                request(agent, request_id=active["id"], wait=0, limit=1)
+                active = head()
+                if active and active["state"] == "unknown":
+                    return {"request_id": request_id, "status": "rejected", "delivery": "not_sent",
+                            "reason": "session_busy_check_pending", "blocked_by": active["id"],
+                            "action": "Use get_result with blocked_by as request_id and wait=120. Do not resend via UI."}
+            if active:
+                if not can_queue:
+                    raise ValueError("session_busy_check_pending")
                 return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
-            raise ValueError("session_busy_check_pending")
         with ADAPTERS[agent]() as a, ExitStack() as stack:
             delivered = False
             bind_message = getattr(a, "message_cursor", None)
@@ -153,7 +172,13 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 if settings:
                     a.validate_settings(model, effort)
                 try:
-                    cursor = a.prepare(sid)
+                    if _dequeue:
+                        cursor = a.prepare(sid, idle_wait=min(30, max(0, deadline - int(time.time()))))
+                        if not db.execute("SELECT 1 FROM tickets WHERE id=? AND state='queued' AND unixepoch()<?",
+                                          (request_id, deadline)).fetchone():
+                            raise ValueError("queue_cancelled")
+                    else:
+                        cursor = a.prepare(sid)
                 except ValueError as exc:
                     if str(exc) == "busy" and can_queue and not _dequeue:
                         return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
@@ -213,8 +238,18 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                     if json.loads(latest) != new_cursor:
                         return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
         else:
-            db.execute("UPDATE tickets SET state=? WHERE id=? AND state IN ('pending','running','unknown')",
-                       (data["status"], request_id))
+            # Stale readers must not overwrite an amendment with an earlier
+            # cursor's failure or wake a callback for the wrong version.
+            saved_cursor = old["cursor"] if old else json.dumps(cursor)
+            changed = db.execute("UPDATE tickets SET state=? WHERE id=? AND cursor=? "
+                                 "AND state IN ('pending','running','unknown')",
+                                 (data["status"], request_id, saved_cursor)).rowcount
+            if not changed:
+                latest = db.execute("SELECT state,cursor FROM tickets WHERE id=?", (request_id,)).fetchone()
+                if latest["state"] == "done" and (not old or old["state"] != "done"):
+                    return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
+                if latest["cursor"] != saved_cursor or latest["state"] == "abandoned":
+                    return {"request_id": request_id, "status": latest["state"]}
         if "text" in data:
             text = data["text"]
             data["text"] = text[offset:offset + limit]

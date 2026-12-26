@@ -6,9 +6,7 @@ import sqlite3
 import time
 
 from adapters.registry import ADAPTERS, ledger
-from core.store import database
-
-TTL = 3600
+from core.store import database, QUEUE_TTL as TTL
 
 
 def expire(db, key, sid):

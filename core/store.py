@@ -8,6 +8,7 @@ import time
 from adapters.registry import ledger
 
 STATE = Path(__file__).resolve().parents[1] / ".state"
+QUEUE_TTL = 3600
 
 
 def database():
@@ -28,8 +29,8 @@ def database():
 def reserve(db, agent, sid, rid, digest, cur, *, queued=False):
     try:
         if queued:
-            if not db.execute("UPDATE tickets SET state='pending',cursor=? WHERE id=? AND state='queued'",
-                              (json.dumps(cur), rid)).rowcount:
+            if not db.execute("UPDATE tickets SET state='pending',cursor=? WHERE id=? AND state='queued' "
+                              "AND created>unixepoch()-?", (json.dumps(cur), rid, QUEUE_TTL)).rowcount:
                 raise ValueError("queue_cancelled")
             return
         db.execute("INSERT INTO tickets(id,agent,sid,digest,cursor,state) VALUES(?,?,?,?,?,'pending')",
@@ -46,11 +47,12 @@ def notification(db, request_id):
     return {"notification": "unconfirmed" if stale else row["state"]}
 
 
-def pending(agent):
+def pending(agent, sid=None):
     with closing(database()) as db:
         return [dict(row) for row in db.execute(
-            "SELECT id AS request_id, sid, state FROM tickets WHERE agent=? "
-            "AND state IN ('starting','needs_ui','queued','pending','running','unknown') ORDER BY created DESC LIMIT 12", (ledger(agent),))]
+            "SELECT id AS request_id, sid, state FROM tickets WHERE agent=? AND (? IS NULL OR sid=?) "
+            "AND state IN ('starting','needs_ui','queued','pending','running','unknown') ORDER BY created DESC LIMIT 12",
+            (ledger(agent), sid, sid))]
 
 
 def abandon(agent, request_id):
