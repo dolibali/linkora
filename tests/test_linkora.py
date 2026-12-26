@@ -138,6 +138,40 @@ class TranscriptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "interleaved_turn"):
             self.feed(type="user", message={"content": "unrelated"})
 
+    def test_compaction_preserves_the_bound_turn_across_tool_calls(self):
+        digest = hashlib.sha256(b"review").hexdigest()
+        for origin, binding in (("peer", {"peer_digest": digest}), ("human", {"expected": digest})):
+            with self.subTest(origin=origin):
+                self.reader = Reply(SID, TAG, **binding)
+                self.feed(type="user", turnOrigin=origin, isMeta=origin == "peer",
+                          turnPromptId="task", message={"content": "review"})
+                for i in range(2):
+                    self.feed(type="assistant", message={"id": str(i), "content": [{"type": "tool_use"}]})
+                    self.feed(type="system", subtype="compact_boundary")
+                    self.feed(type="user", turnOrigin=origin, turnPromptId="task", isCompactSummary=True,
+                              message={"content": "summary"})
+                self.feed(**self.answer)
+                self.assertIsNone(self.reader.answer())
+                self.feed(**self.stop)
+                self.assertEqual((self.reader.answer(), self.reader.tool_calls), ("hello", 2))
+
+    def test_compaction_requires_a_matching_nonempty_prompt_id(self):
+        for original, summary in (("task", "other"), ("task", None), (None, None), ("", ""), (1, 1)):
+            with self.subTest(original=original, summary=summary):
+                self.reader = Reply(SID, TAG)
+                self.feed(**self.start, turnPromptId=original)
+                with self.assertRaisesRegex(ValueError, "interleaved_turn"):
+                    self.feed(type="user", turnOrigin="peer", turnPromptId=summary, isCompactSummary=True)
+
+    def test_prompt_id_alone_cannot_hide_an_interleaved_message(self):
+        for origin in ("human", "peer"):
+            with self.subTest(origin=origin):
+                self.reader = Reply(SID, TAG)
+                self.feed(**self.start, turnPromptId="task")
+                with self.assertRaisesRegex(ValueError, "interleaved_turn"):
+                    self.feed(type="user", turnOrigin=origin, isMeta=origin == "peer",
+                              turnPromptId="task", message={"content": "another request"})
+
     def test_busy_and_unknown_protocol_fail_closed(self):
         for meta in [{"status": "busy"}, {"status": "idle", "peerProtocol": 99}]:
             with self.assertRaises(ValueError):

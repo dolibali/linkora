@@ -24,10 +24,15 @@ class Reply:
         self.failure = None
         self.sid, self.marker = sid, marker
         self.started = False
+        self.turn_prompt_id = None
         self.seen = set()
         self.parts = {}
         self.final = None
         self.stopped = False
+
+    def _start(self, prompt):
+        self.started = True
+        self.turn_prompt_id = prompt.get("turnPromptId")
 
     def feed(self, j):
         if j.get("isSidechain") or j.get("type") not in ("user", "assistant", "system"):
@@ -41,13 +46,19 @@ class Reply:
         msg = j.get("message", {})
         c = msg.get("content", "")
         if j["type"] == "user":
+            # Desktop records auto-compaction as a user row within the original turn.
+            if j.get("isCompactSummary") is True:
+                prompt_id = j.get("turnPromptId")
+                require(isinstance(prompt_id, str) and prompt_id.strip() and prompt_id == self.turn_prompt_id,
+                        "interleaved_turn")
+                return
             if isinstance(c, list) and any(b.get("type") == "tool_result" for b in c):
                 return
             if self.peer_digest and not self.started:
                 # Desktop tags inbox tasks as both isMeta and turnOrigin=peer.
                 if j.get("turnOrigin") == "peer":
                     require(peer_matches(c, self.peer_digest), "peer_identity_mismatch")
-                    self.started = True
+                    self._start(j)
                 elif not j.get("isMeta") and not local_setting(j, user_text(c)):
                     raise ValueError("interleaved_turn")
             elif self.expected and not self.started and not j.get("isMeta"):
@@ -59,13 +70,13 @@ class Reply:
                 require(j.get("turnOrigin") in (None, "human", "user")
                         and hashlib.sha256(text.encode()).hexdigest() == self.expected,
                         "composer_identity_mismatch")
-                self.started = True
+                self._start(j)
             elif self.draft and not self.started and not j.get("isMeta"):
                 require(first_prompt(c).startswith(self.marker + " "), "draft_marker_mismatch")
-                self.started = True
+                self._start(j)
             elif not self.expected and not self.peer_digest and j.get("turnOrigin") == "peer" and isinstance(c, str) and self.marker in c:
                 require(not self.started, "duplicate_prompt")
-                self.started = True
+                self._start(j)
             elif self.started and (not j.get("isMeta") or j.get("turnOrigin") == "peer"):
                 raise ValueError("interleaved_turn")
             return
