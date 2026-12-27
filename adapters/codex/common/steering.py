@@ -74,13 +74,16 @@ def address(sid, marker):
 
 
 def steer(sid, parent, cursor, message):
+    from .shared import active
+    if parent.startswith("turn:"):
+        return active(sid, parent=parent, message=message)
     path = address(sid, f"[linkora:{parent}]")
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(12)
         try:
             client.connect(str(path))
         except OSError:
-            return queue_hint("steer_owner_unavailable")
+            return active(sid, parent=parent, message=message)
         client.sendall(message.encode())
         client.shutdown(socket.SHUT_WR)
         reply = client.recv(32)

@@ -45,7 +45,9 @@
 - 独立任务排到队首时，Linkora 会检查同一会话最近一轮是否误报失败。只有能核对原消息的异常请求才会触发后台回读，无需 Agent 主动查询。恢复后沿用原请求号和通知设置，后续任务按顺序等待。
 - 若旧版本误报失败，原通知已排队、已送达或投递不明时，恢复后不会再通知一次。请用原请求号调用 `get_result(wait=120)`。只有能确认通知未发出且仍在原等待期限内时才恢复监听。
 - 遇到旧请求 `unknown`，新请求先触发一次只读核验。仍无法核实时返回 `blocked_by`。若同时收到 `retryable=false`，请停止轮询并报告原请求号和投递状态。沙箱临时断开时，仍运行的队列和回调进程只对临时连接错误做最多五次退避回读，不重试发送。
-- Codex 新建任务由 Linkora 的 App Server 连接持有。续聊默认在此类会话上尝试恢复原设置，其他现有桌面会话默认走官方队列。需要保证可插话时，在**首次发送**时传 `steerable=true`。若桌面端已持有写入权，会在发送前返回 `desktop_owns_thread`。需要桌面交互审批时可指定 `steerable=false` 使用队列。只向返回 `steerable=true` 的进行中任务插话。
+- Codex 新建任务由 Linkora 的 App Server 连接持有。续聊默认在此类会话上尝试恢复原设置，其他现有桌面会话默认走官方队列。需要保证可插话时，在**首次发送**时传 `steerable=true`。若桌面端已持有写入权，会在发送前返回 `desktop_owns_thread`。需要桌面交互审批时可指定 `steerable=false` 使用队列。已有 Linkora 请求时，优先用原请求号插话。若原连接不可达，Linkora 只在共享服务上核实原消息标记和当前轮次后发送。
+- 对没有原请求号的 Codex 任务，调用 `list_sessions(query="<完整会话 UUID>")`。若返回 `follow_up_to`，将这个值（`turn:<轮次 UUID>`）连同同一 `sid`、新请求号和补充正文传给 `send_message`。返回 `accepted` 只表示该轮已接受补充，结果留在原会话，不新建任务或回调。切换轮次后旧值失效。投递不明时不要重发。
+- 该扩展要求持有目标轮次的 Codex App Server 已开放本机 Unix 控制套接字，且注册 MCP 的 Python 可加载可选的 `websockets>=15`。Linkora 不启动共享服务，不抢占桌面写入权。连接不到该服务时，仍可给 Linkora 持有的任务插话，其他独立任务可以排队。
 - 同一会话最多等待 8 条独立任务，按入队顺序发送，其他会话可并行。等待上限 1 小时。正文只保留在临时工作进程内，重启后不会重发。上一请求投递不明时，先核对原号。仅在确认放弃时用 CLI 的 `abandon` 解除等待，已经投递的任务不会撤回。
 
 ### 双向自动回调
@@ -57,17 +59,20 @@
 ```
 
 1. 开启后默认 `wait=0`。收到 `notification=watching`，原会话可以结束本轮，无需轮询。若已同步返回最终结果，不再唤醒。
-2. 接收方在自己的会话中正常回复即可。Linkora 在任务完成或明确失败时向发起会话投递一次短消息，标明原请求号、目标和状态。通知不转发正文，会消耗发起方一次模型轮次。
+2. 接收方在自己的会话中正常回复即可。Linkora 等发起会话空闲后再发送一条短消息，如「Claude 已完成 review_001。」或「Codex 执行失败 review_001。」通知不转发正文，可能消耗发起方一次模型轮次。
 3. 发起方核对请求号后调用 `get_result` 读取结果，沿用原目标和请求号。无需另一端主动回调。请勿自动转发结果或把通知当作新的任务授权。
+
+发起会话正在用 `get_result` 等待时，先让这次读取返回。若已核实的原会话在投递前读到最终结果或失败，通知会标为 `consumed`。查询进度、其他会话的读取、内部队列检查和回调进程的读取都不会取消提醒。已进入发送阶段或客户端队列的通知无法撤回。
 
 **如何选回原会话**　只用本次 MCP 调用的上下文。Codex 提供 `_meta.threadId`。两种 Claude 使用 `claudecode/sessionId` 或 `claudecode/toolUseId`，收到工具调用 ID 时只在忙碌的 Desktop 会话中核对未结束的同一次调用，最多读每份候选记录末尾 64 KiB。无法唯一确认来源时拒绝发送。不能在工具参数里另填回调地址。旧会话若看不到 `notify`，请重连 MCP。
 
-**开销和限制**　每个异步任务只启动一个临时等待进程。Claude 使用文件事件，Codex 续聊使用退避查询，新建 Codex 会话由同一进程持有首轮连接。等待任务结果最长一小时。无常驻轮询。原 Claude 会话忙时最多再等 120 秒，期间重新核验进程身份。会话退出、磁盘断开、电脑重启或投递不明时不自动重发。
+**开销和限制**　每个异步任务只启动一个临时等待进程。Claude 使用文件事件，Codex 续聊使用退避查询，新建 Codex 会话由同一进程持有首轮连接。等待任务结果和发起会话空闲共用一小时期限。Codex 退避检查最近一轮，Claude 在本地等待并核验同一进程，均不调用模型查询进度。无常驻轮询。会话退出、磁盘断开、电脑重启或投递不明时不自动重发。
 
 | `notification` | 含义 |
 |---|---|
 | `watching` / `sending` | 正等待结果或正在投递通知 |
 | `queued` / `delivered` | 消息已排队或已在原会话中观察到。是否处理取决于接收方 |
+| `consumed` | 原会话已主动读取最终结果，省去通知 |
 | `cancelled` | 原任务已在投递通知前被放弃 |
 | `failed` / `unconfirmed` / `expired` | 通知失败、未确认或超时。按原号查结果，勿重发任务 |
 
@@ -215,18 +220,18 @@ linkora → mcp/server.py        保持客户端连接，按需检查版本
 Codex MCP → linkora serve claude_manager → 校验 Manager 会话 → 后台收件箱投递原文
                                   ← cm shell -T "$ACCOUNT" + inotify 增量回读
 原生 Claude → 本地会话注册记录 → 本机收件箱及 kqueue 增量读取
-开启 notify → core/completion.py 等待原请求 → 原子领取通知 → 原发起会话 → get_result
+开启 notify → core/completion.py 等待原请求 → 等发起方空闲 → 未读时原子领取通知 → 原发起会话 → get_result
                                         ├─ Codex 队列
                                         └─ 原生或 Manager 原会话收件箱
 独立任务遇忙 → core/outbox.py → 按会话依次发送
 Claude Code → cm-mcp → linkora serve codex → codex queue --thread 或 thread/resume
                                          ← App Server 分页回读
-Codex 插话 → 当前任务的本地 Unix 套接字 → 原 App Server 连接 → turn/steer
+Codex 插话 → 原任务连接或已验证的本机共享 App Server → turn/steer
 新 Codex 会话 → App Server → thread/start → 校验 → turn/start → 结果
 新 Claude 会话 → Code 草稿 → 本地控件核对并发送 → 首条消息摘要匹配 → 结果
 ```
 
-- Python 3.11+，Python 运行时零第三方包，本地界面控制使用 macOS 自带框架。stdio，按客户端启动。无监听端口，等待由程序负责。请求结束后释放本次读取进程。工具内部重试查询，发送动作不自动重试。
+- Python 3.11+，基础功能无第三方 Python 依赖，共享 App Server 插话按需加载 websockets，本地界面控制使用 macOS 自带框架。stdio，按客户端启动。无监听端口，等待由程序负责。请求结束后释放本次读取进程。工具内部重试查询，发送动作不自动重试。
 - `core/bridge.py` 和 `core/store.py` 管请求号、分页和单会话在途约束。SQLite 在 `.state/requests.db` 记录会话 ID、请求号、正文摘要、游标、状态和时间，待绑定草稿还会记录选定的工作目录，自动发送时暂存已有 Claude 会话 ID 用于排除旧会话，未缓存正文和回答。保留记录用于去重。不要共享这个目录。源客户端仍按各自规则保存完整历史。Codex CLI 的 --message 会让短时进程参数包含正文，不要传密码或密钥。
 - `adapters/codex/` 使用官方 [queue](https://learn.chatgpt.com/docs/cli/reference) 和 [App Server](https://developers.openai.com/codex/app-server/)。只有持有任务的进程在执行期间监听私有 Unix 套接字，按 `expectedTurnId` 校验插话。查询靠请求标记和新轮次匹配，首次发现最多向前查 24 轮。完成后按 turnId 回读。没有确认时不猜测。
 - `adapters/claude/common/` 的收发模块对接 [Claude 跨会话消息收件箱](https://code.claude.com/docs/en/cross-session-messaging)。投递前检查账号内会话 UUID、运行实例、Socket 所有者及对端进程。未读取登录令牌。遵守接收端策略，不跳过审批。注册文件、具体帧、transcript 标记属于版本相关实现，升级后应复验。按投递方式匹配 peer 记录或输入框正文，再检查 end_turn 的非空文本和 stop_hook_summary。返回正文和本轮工具调用数，不返回工具内容及思考块。遇到不匹配的交错会话、文件轮转或异常时优先停止。

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from adapters import gui
 from adapters.claude.common import messaging
-from adapters.claude.desktop import runtime
+from adapters.claude.desktop import ClaudeDesktop, runtime
 from adapters.claude.sandboxes.manager import ClaudeManager
 from adapters.registry import destinations
 from core import completion, store
@@ -132,9 +132,25 @@ class NativeDesktop(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"notify_requires_unique_caller"):
             completion.check_origin("codex",{"threadId":self.sid},"send_message","task001",self.name)
         received = self.listen()
-        self.assertEqual(completion.receipt(self.name,self.sid,"task001","codex","done"),"delivered")
-        self.assertIn("[linkora-result:task001]", received.result())
+        with ClaudeDesktop() as client:
+            self.assertTrue(client.notification_ready(self.sid, 1))
+            self.assertEqual(completion.receipt(client,self.sid,"task001","codex","done"),"delivered")
+        self.assertEqual("Codex 已完成 task001。", received.result())
         self.open.assert_not_called()
+
+    def test_notice_rechecks_original_process_and_busy_state_before_writing(self):
+        self.register(status="busy", procStart=1)
+        with ClaudeDesktop() as client:
+            self.assertFalse(client.notification_ready(self.sid, 0))
+            self.register(status="idle", procStart=1)
+            self.assertTrue(client.notification_ready(self.sid, 0))
+            self.register(status="busy", procStart=1)
+            self.assertEqual(client.notify(self.sid, "test"), "busy_before_send")
+            self.register(status="idle", procStart=2)
+            with self.assertRaisesRegex(ValueError, "session_changed"):
+                client.notify(self.sid, "test")
+            with self.assertRaisesRegex(ValueError, "session_changed"):
+                client.notification_ready(self.sid, 0)
 
     def test_native_first_turn_link_settings_and_receipt(self):
         def submit(agent, **args):

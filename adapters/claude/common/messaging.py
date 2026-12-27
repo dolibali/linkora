@@ -202,7 +202,7 @@ def owns_call(path, sid, tool_id, tool, rid):
             if item.get("type") == "tool_use" and item.get("id") == tool_id:
                 args = item.get("input", {})
                 return (row.get("type") == "assistant" and item.get("name") == "mcp__linkora__" + tool
-                        and args.get("request_id") == rid and args.get("notify") is True)
+                        and args.get("request_id") == rid and (tool == "get_result" or args.get("notify") is True))
     return False
 
 
@@ -256,8 +256,22 @@ def wait_idle(initial, seconds, reason):
 
 def notify(req):
     sid = req["sid"]
-    rows = resolve(sid)
+    probe = req.get("op") == "notice_ready"
+    rows = list(local_sessions(sid)) if probe else resolve(sid)
     require(len(rows) == 1, "session_not_active")
+    identity = [rows[0]["pid"], rows[0].get("procStart"), rows[0].get("messagingSocketPath")]
+    require(req.get("identity", identity) == identity, "session_changed")
+    if probe:
+        require(rows[0].get("status") in ("idle", "busy"), "session_not_active")
+        try:
+            wait_idle(rows[0], req["wait"], "caller_busy")
+        except ValueError as exc:
+            if str(exc) != "caller_busy":
+                raise
+            return {"identity": identity, "idle": False}
+        return {"identity": identity, "idle": True}
+    if not req["wait"] and rows[0].get("status") == "busy":
+        return {"status": "busy_before_send"}
     current = wait_idle(rows[0], min(120, req["wait"]), "caller_busy")
     path = transcript(sid)
     return watch(path, dict(req, cursor=checkpoint(path), wait=12), current)
@@ -435,7 +449,7 @@ def main(req):
         return {"sessions": rows}
     if op == "origin":
         return origin(req)
-    if op == "notify":
+    if op in ("notice_ready", "notify"):
         return notify(req)
     if op == "submitted":
         return submitted(req)

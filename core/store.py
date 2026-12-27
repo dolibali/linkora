@@ -23,6 +23,8 @@ def database():
     db.execute("""CREATE INDEX IF NOT EXISTS session_tickets ON tickets(agent, sid, state)""")
     db.execute("""CREATE TABLE IF NOT EXISTS notifications (
         id TEXT PRIMARY KEY, origin TEXT NOT NULL, state TEXT NOT NULL, expires INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS notification_reads (
+        token INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, expires INTEGER NOT NULL)""")
     return db
 
 

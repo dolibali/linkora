@@ -51,6 +51,15 @@ class Codex(AppServer):
         except LaunchIssue as exc:
             return "not_installed" if str(exc) == "app_missing" else "unavailable"
 
+    def sessions(self, *, history=True, wake=False, sid=None):
+        rows = super().sessions(history=history, wake=wake, sid=sid)
+        if sid and rows:
+            from ..common.shared import active
+            ref = active(sid).get("follow_up_to")
+            if ref:
+                rows[0]["follow_up_to"] = ref
+        return rows
+
     def list_models(self):
         return {"models": self.models()}
 
@@ -124,11 +133,21 @@ class Codex(AppServer):
             client.check_thread(sid)
         return sid
 
-    def notify(self, sid, marker, notice):
-        self.check_thread(sid)
+    def notification_ready(self, sid, wait):
+        if not self.observed:
+            self.observed = self.check_thread(sid)
         rows = self.turns(sid)["data"]
+        # A separate stdio reader can see another writer's unfinished
+        # turn as interrupted without a completion timestamp.
+        if rows and (rows[0]["status"] == "inProgress" or
+                     rows[0]["status"] == "interrupted" and rows[0].get("completedAt") is None):
+            return False
+        self.notice_cursor = rows[0]["id"] if rows else ""
+        return True
+
+    def notify(self, sid, notice):
         self.ack_only = True
-        reply = self.exchange(sid, marker, rows[0]["id"] if rows else "", notice, 12)
+        reply = self.exchange(sid, notice, self.notice_cursor, notice, 12)
         return "delivered" if reply.get("turn") else "queued"
 
     def prepare(self, sid, *, idle_wait=0):

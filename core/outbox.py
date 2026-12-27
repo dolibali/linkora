@@ -138,12 +138,16 @@ def run_queued(agent, rid, text, model, effort, steerable):
 
 
 def follow_up(db, agent, sid, rid, parent, message, digest):
-    if not isinstance(parent, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,48}", parent) or rid == parent:
+    direct = agent == "codex" and isinstance(parent, str) and parent.startswith("turn:")
+    if direct:
+        if not re.fullmatch(r"turn:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", parent):
+            raise ValueError("invalid_follow_up_to")
+    elif not isinstance(parent, str) or not re.fullmatch(r"[A-Za-z0-9_-]{6,48}", parent) or rid == parent:
         raise ValueError("invalid_follow_up_to")
     key = ledger(agent)
     binding = f"follow:{parent}:{digest}"
     original = db.execute("SELECT * FROM tickets WHERE id=? AND agent=? AND sid=?", (parent, key, sid)).fetchone()
-    if not original:
+    if not direct and not original:
         raise ValueError("follow_up_target_mismatch")
     old = db.execute("SELECT * FROM tickets WHERE id=?", (rid,)).fetchone()
     if old:
@@ -151,7 +155,7 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
             raise ValueError("request_conflict")
         return {**json.loads(old["cursor"]), "replayed": True}
     adapter = ADAPTERS[agent]
-    if (original["state"] in ("failed", "unknown") and original["cursor"]
+    if (not direct and original["state"] in ("failed", "unknown") and original["cursor"]
             and hasattr(adapter, "can_recover") and adapter.can_recover(json.loads(original["cursor"]))):
         # A direct amendment gets the same read-only reconciliation as get_result.
         from core.bridge import request
@@ -162,9 +166,10 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
         if current["status"] != "running":
             raise ValueError("turn_not_active")
         original = db.execute("SELECT * FROM tickets WHERE id=?", (parent,)).fetchone()
-    if original["state"] not in ("pending", "running"):
+    if not direct and original["state"] not in ("pending", "running"):
         raise ValueError("turn_not_active")
-    receipt = {"request_id": parent, "follow_up_id": rid, "status": "unknown", "delivery": "unconfirmed"}
+    receipt = {"request_id": rid} if direct else {"request_id": parent, "follow_up_id": rid}
+    receipt.update(status="unknown", delivery="unconfirmed")
     try:
         # Serialize supplements across MCP processes without locking other sessions during I/O.
         if not db.execute(
@@ -174,7 +179,7 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
             raise ValueError("follow_up_busy")
     except sqlite3.IntegrityError:
         raise ValueError("request_conflict") from None
-    cursor = json.loads(original["cursor"])
+    cursor = None if direct else json.loads(original["cursor"])
     updated = None
     try:
         if hasattr(adapter, "with_follow_up"):
@@ -184,7 +189,8 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
                 raise ValueError("turn_changed")
             updated = candidate
         receipt.update(adapter.steer(sid, parent, cursor, message))
-        receipt.update(notification(db, parent))
+        if not direct:
+            receipt.update(notification(db, parent))
     except json.JSONDecodeError:
         receipt["reason"] = "steer_unconfirmed"
     except ValueError as exc:

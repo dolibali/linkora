@@ -47,20 +47,23 @@ def tools(allowed):
         opts["wake"] = BOOL
     add("list_sessions", "Find sessions by title or UUID. Use get_result for task progress.", opts)
     send = {**SEND, "notify": {**BOOL, "description":
-            "Prefer true for long tasks. Wait for one completion notice without polling. Defaults wait to 0."}}
+            "For async work, return immediately and wait for the completion notice. Defaults wait to 0."}}
     owner = {"steerable": {**BOOL, "description":
              "Run this idle desktop thread via App Server for later follow-ups. No interactive approvals."}} if "codex" in names else {}
+    follow = {**RID, "description": "Original request_id. Shares result and callback. Fresh request_id, no settings or notify."}
+    if "codex" in names:
+        follow["pattern"] = "^([A-Za-z0-9_-]{6,48}|turn:[a-f0-9-]{36})$"
+        follow["description"] += " For a live desktop turn use follow_up_to from list_sessions(query=sid). Delivery only."
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
     add("create_session", "Start a new session in another agent app with one task. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
     add("send_message", "Send to another agent's session. Amend active work with follow_up_to. Otherwise queue if busy. Omit unchanged model and effort. No approvals or refused tasks.",
-        {"sid": STR, **send, **owner, "follow_up_to": {**RID, "description":
-         "Original request_id. Use a fresh request_id for the amendment. Inherits result and callback. Omit settings and notify."}},
+        {"sid": STR, **send, **owner, "follow_up_to": follow},
         ("sid", "message"))
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Only for recovery after manually sending the exact new draft."}
-    add("get_result", "Read by request_id. Prefer wait=120. Stop on retryable=false or a final status. Page with offset=next_offset.",
+    add("get_result", "Read once after a notice or use wait=120 without notify. Stop on retryable=false or a final status. Page with offset=next_offset.",
         read, ("request_id",), read=True)
     return entries
 
@@ -135,6 +138,9 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
             result = start_detached(agent, origin, opts)
         else:
             result = watch(origin, deliver(agent, name, opts))
+    elif name == "get_result" and origin:
+        from core.completion import read_result
+        result = read_result(agent, opts, origin, caller)
     else:
         result = deliver(agent, name, opts)
     status = result.get("status")

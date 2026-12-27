@@ -23,6 +23,9 @@ class OutboxTests(unittest.TestCase):
         self.enterContext(patch.object(store, "STATE", root))
         self.db = self.enterContext(closing(store.database()))
         self.sid = str(uuid4())
+        self.enterContext(patch("adapters.codex.common.shared.endpoint", return_value=None))
+        self.caller = Mock()
+        self.enterContext(patch.object(Codex, "__enter__", return_value=self.caller))
         self.launch = self.enterContext(patch.object(completion, "launch"))
         self.prepare = self.enterContext(patch.object(ClaudeManager, "prepare", return_value=[1, 2, 3]))
         self.exchange = self.enterContext(patch.object(ClaudeManager, "exchange", return_value={"status": "pending"}))
@@ -234,7 +237,7 @@ class OutboxTests(unittest.TestCase):
         with patch.object(completion, "receipt", return_value="delivered") as wake:
             completion.worker("parent1")
             completion.worker("parent1")
-            wake.assert_called_once_with("codex", source.split(":")[1], "parent1", "claude_manager", "done")
+            wake.assert_called_once_with(self.caller, source.split(":")[1], "parent1", "claude_manager", "done")
         self.drain("queued1")
         self.drain("queued1")
         self.assertEqual([c.args[3] for c in self.exchange.call_args_list if c.args[3]],
@@ -322,7 +325,7 @@ class OutboxTests(unittest.TestCase):
             self.drain("queued1")
             completion.worker("parent1")
             steer.assert_called_once()
-            wake.assert_called_once_with("codex", origin, "parent1", "claude_manager", "done")
+            wake.assert_called_once_with(self.caller, origin, "parent1", "claude_manager", "done")
         self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, None, "body-queued1"])
 
     def test_queue_checks_real_failure_only_once_across_busy_retries(self):

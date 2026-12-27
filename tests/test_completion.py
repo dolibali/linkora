@@ -1,5 +1,7 @@
 """Offline return-to-caller and permission probes. No desktop actions."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import threading
 from pathlib import Path
 import tempfile
 import unittest
@@ -26,6 +28,7 @@ class CompletionTests(unittest.TestCase):
         self.enterContext(patch.object(Codex, "__enter__", return_value=self.codex))
         for name in ("check_thread", "turns", "exchange"):
             self.enterContext(patch.object(self.codex, name))
+        self.codex.turns.return_value = {"data": []}
         self.enterContext(patch.object(ClaudeManager, "prepare", return_value=[1, 2, 3]))
         self.send = self.enterContext(patch.object(ClaudeManager, "exchange",
                                                    return_value={"status": "pending"}))
@@ -57,19 +60,157 @@ class CompletionTests(unittest.TestCase):
         self.assertIn("No polling", first["action"])
         self.assertEqual(self.send.call_args.args[-1], 0)
         self.send.return_value = {"status":"done", "text":"sensitive reply"}
-        self.codex.turns.return_value = {"data":[{"id":"prev", "status":"inProgress"}]}
+        self.codex.turns.side_effect = [{"data":[{"id":"prev", "status":"inProgress"}]},
+                                        {"data":[{"id":"prev", "status":"completed"}]}]
         self.codex.exchange.return_value = {"status":"running", "turn":"new"}
-        completion.worker("return01")
-        completion.worker("return01")
+        with patch("core.completion.time.sleep") as sleep:
+            completion.worker("return01")
+            completion.worker("return01")
+            sleep.assert_called_once()
         self.assertEqual(self.state(), "delivered")
         self.assertTrue(self.send_async()["replayed"])
         self.launch.assert_called_once_with("return01")
         self.codex.exchange.assert_called_once()
         sid, marker, cursor, text, _ = self.codex.exchange.call_args.args
-        self.assertEqual((sid, marker, cursor), (self.caller, "[linkora-result:return01]", "prev"))
-        self.assertNotIn("sensitive", text)
+        self.assertEqual((sid, marker, cursor), (self.caller, "Claude 已完成 return01。", "prev"))
+        self.assertEqual(text, marker)
         self.assertEqual([c.args[3] for c in self.send.call_args_list], ["test", None, None])
         self.assertEqual(invoke(self.target, "get_result", {"request_id":"return01"})["notification"], "delivered")
+
+    def read(self, **opts):
+        return dispatch(self.target, self.target, "get_result", dict(request_id="return01", **opts),
+                        origin={"threadId": self.caller})
+
+    def test_only_the_originating_final_read_consumes_the_notice(self):
+        self.send_async()
+        self.assertEqual(self.read(wait=0)["notification"], "watching")
+        self.send.side_effect = lambda *a: {"status":"done", "text":"answer"}
+        for meta in ({}, {"threadId":str(uuid4())}, {"threadId":self.caller, "claudecode/sessionId":self.caller}):
+            data = dispatch(self.target, self.target, "get_result", {"request_id":"return01"}, origin=meta)
+            self.assertEqual(data["notification"], "watching")
+        self.assertEqual(self.send_async()["notification"], "watching")
+        page = self.read(limit=2)
+        self.assertEqual((page["notification"], page["text"], page["next_offset"]), ("consumed","an",2))
+        self.assertEqual(self.read(offset=2)["text"], "swer")
+        completion.worker("return01")
+        self.codex.turns.assert_not_called()
+        self.codex.exchange.assert_not_called()
+
+    def test_inflight_result_beats_concurrent_completion(self):
+        self.send_async()
+        self.send.side_effect = lambda *a: {"status":"done", "text":"answer"}
+        reading, waiting, release = threading.Event(), threading.Event(), threading.Event()
+        def read(*args, **kw):
+            reading.set()
+            self.assertTrue(release.wait(3))
+            return bridge.request(*args, **kw)
+        def pause(delay):
+            waiting.set()
+            release.wait(3)
+        with patch.object(completion, "request", side_effect=read), patch("core.completion.time.sleep", side_effect=pause), \
+                ThreadPoolExecutor(2) as pool:
+            foreground = pool.submit(self.read, wait=120)
+            self.assertTrue(reading.wait(3))
+            background = pool.submit(completion.worker, "return01")
+            self.assertTrue(waiting.wait(3))
+            release.set()
+            self.assertEqual(foreground.result(timeout=3)["notification"], "consumed")
+            background.result(timeout=3)
+        self.codex.exchange.assert_not_called()
+        with closing(store.database()) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM notification_reads").fetchone())
+
+    def test_failed_read_releases_guard_and_stale_reader_expires(self):
+        self.send_async()
+        with self.assertRaisesRegex(ValueError, "session_mismatch"):
+            self.read(sid=str(uuid4()))
+        with closing(store.database()) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM notification_reads").fetchone())
+            db.execute("INSERT INTO notification_reads(id,expires) VALUES('return01',0)")
+        self.send.return_value = {"status":"done", "text":"ok"}
+        self.codex.exchange.return_value = {"turn":"new"}
+        completion.worker("return01")
+        self.assertEqual(self.read()["notification"], "delivered")
+        self.codex.exchange.assert_called_once()
+
+    def test_unfinished_codex_turn_allows_read_while_waiting(self):
+        self.send_async()
+        self.send.return_value = {"status":"done", "text":"ok"}
+        self.codex.turns.return_value = {"data":[{"id":"prev","status":"interrupted","completedAt":None}]}
+        with patch("core.completion.time.sleep", side_effect=lambda _: self.read()) as pause:
+            completion.worker("return01")
+            pause.assert_called_once()
+        self.assertEqual(self.state(), "consumed")
+        self.codex.exchange.assert_not_called()
+        self.codex.turns.return_value["data"][0]["completedAt"] = 123
+        self.assertTrue(self.codex.notification_ready(self.caller, 1))
+
+    def test_two_workers_only_one_can_claim(self):
+        self.send_async()
+        self.send.return_value = {"status":"done", "text":"ok"}
+        bridge.request(self.target, request_id="return01")
+        self.codex.exchange.return_value = {"turn":"new"}
+        barrier = threading.Barrier(2)
+        def ready(*args):
+            barrier.wait(3)
+            return True
+        with patch.object(self.codex, "notification_ready", side_effect=ready), \
+                patch.object(self.codex, "notify", return_value="delivered") as notify, ThreadPoolExecutor(2) as pool:
+            list(pool.map(completion.worker, ["return01"] * 2))
+            notify.assert_called_once_with(self.caller, "Claude 已完成 return01。")
+        self.assertEqual(self.state(), "delivered")
+
+    def test_reverse_long_read_uses_original_claude_tool_id(self):
+        meta = {"claudecode/toolUseId":"toolu_123456"}
+        self.codex.exchange.side_effect = [{"status":"pending"}, {"status":"done","text":"ok"}]
+        with patch.object(Codex, "prepare", return_value="prev"), \
+                patch.object(ClaudeManager,"notification_origin",return_value=self.caller) as resolve, \
+                patch.object(ClaudeManager,"notify") as notify:
+            dispatch("codex","codex","send_message",self.args,origin=meta)
+            result = dispatch("codex","codex","get_result",{"request_id":"return01"},origin=meta)
+            resolve.assert_called_with(meta, "get_result", "return01")
+            self.assertEqual(result["notification"], "consumed")
+            completion.worker("return01")
+            notify.assert_not_called()
+
+    def test_unverifiable_origin_never_swallows_a_notice_or_loses_the_read(self):
+        self.send_async()
+        self.send.return_value = {"status":"failed", "reason":"turn_interrupted", "delivery":"received"}
+        meta = {"claudecode/toolUseId":"toolu_123456"}
+        with patch.object(ClaudeManager, "notification_origin", side_effect=ValueError("ambiguous")):
+            data = dispatch(self.target,self.target,"get_result",{"request_id":"return01"},origin=meta)
+        self.assertEqual((data["status"], self.state()), ("failed", "watching"))
+        self.assertEqual(self.read()["notification"], "consumed")
+        completion.worker("return01")
+        self.codex.exchange.assert_not_called()
+
+    def test_reverse_busy_preflight_can_be_consumed_without_delivery(self):
+        meta = {"claudecode/sessionId":self.caller}
+        self.codex.exchange.side_effect = [{"status":"pending"}, {"status":"done","text":"ok"},
+                                           {"status":"done","text":"ok"}]
+        def ready(*args):
+            dispatch("codex","codex","get_result",{"request_id":"return01"},origin=meta)
+            return True
+        with patch.object(Codex,"prepare",return_value="prev"), \
+                patch.object(ClaudeManager,"notification_origin",return_value=self.caller), \
+                patch.object(ClaudeManager,"notification_ready",side_effect=ready), \
+                patch.object(ClaudeManager,"notify") as notify, patch("core.completion.time.sleep"):
+            dispatch("codex","codex","send_message",self.args,origin=meta)
+            completion.worker("return01")
+            self.assertEqual(self.state(), "consumed")
+            notify.assert_not_called()
+
+    def test_reverse_wakes_once_if_busy_between_check_and_send(self):
+        self.codex.exchange.side_effect = [{"status":"pending"}, {"status":"done","text":"ok"},
+                                           {"status":"done","text":"ok"}]
+        with patch.object(Codex,"prepare",return_value="prev"), \
+                patch.object(ClaudeManager,"notification_origin",return_value=self.caller), \
+                patch.object(ClaudeManager,"notification_ready",return_value=True), \
+                patch.object(ClaudeManager,"notify",side_effect=["busy_before_send","delivered"]) as notify:
+            dispatch("codex","codex","send_message",self.args,origin={"claudecode/sessionId":self.caller})
+            completion.worker("return01")
+            completion.worker("return01")
+            self.assertEqual((self.state(), notify.call_count), ("delivered", 2))
 
     def test_sandbox_restart_only_retries_reads_and_notifies_once(self):
         from core.errors import LaunchIssue
@@ -80,7 +221,7 @@ class CompletionTests(unittest.TestCase):
             completion.worker("return01")
             completion.worker("return01")
             sleep.assert_called_once_with(2)
-            wake.assert_called_once_with("codex", self.caller, "return01", self.target, "failed")
+            wake.assert_called_once_with(self.codex, self.caller, "return01", self.target, "failed")
         self.assertEqual(self.state(), "delivered")
         self.assertEqual(invoke(self.target, "get_result", {"request_id": "return01"})["reason"], "turn_interrupted")
         self.assertEqual([c.args[3] for c in self.send.call_args_list], ["test", None, None])
@@ -102,7 +243,7 @@ class CompletionTests(unittest.TestCase):
         with patch.object(completion, "receipt", return_value="delivered") as wake:
             completion.worker("return01")
             completion.worker("return01")
-            wake.assert_called_once_with("codex", self.caller, "return01", self.target, "done")
+            wake.assert_called_once_with(self.codex, self.caller, "return01", self.target, "done")
         self.assertEqual([c.args[3] for c in self.send.call_args_list if c.args[3]], ["test"])
 
     def test_watch_ignores_stale_failure_after_recovery(self):
@@ -117,7 +258,7 @@ class CompletionTests(unittest.TestCase):
         with patch.object(completion, "background_read", side_effect=read), \
                 patch.object(completion, "receipt", return_value="delivered") as wake:
             completion.worker("return01")
-            wake.assert_called_once_with("codex", self.caller, "return01", self.target, "done")
+            wake.assert_called_once_with(self.codex, self.caller, "return01", self.target, "done")
 
     def test_ambiguous_read_never_retries_or_wakes(self):
         self.send_async()
@@ -184,6 +325,7 @@ class CompletionTests(unittest.TestCase):
         args = dict(self.args, sid=str(uuid4()))
         with patch.object(Codex, "prepare", return_value="before"), \
                 patch.object(ClaudeManager,"notification_origin",return_value=self.caller) as resolve, \
+                patch.object(ClaudeManager, "notification_ready", return_value=True), \
                 patch.object(ClaudeManager,"notify",return_value="delivered") as notify:
             meta = {"claudecode/toolUseId":"toolu_123456"}
             result = dispatch("codex","codex","send_message",args,origin=meta)
@@ -193,7 +335,7 @@ class CompletionTests(unittest.TestCase):
             completion.worker("return01")
             self.assertEqual(self.state(),"delivered")
             notify.assert_called_once()
-            self.assertEqual(notify.call_args.args[:2], (self.caller,"[linkora-result:return01]"))
+            self.assertEqual(notify.call_args.args[:2], (self.caller,"Codex 已完成 return01。"))
             self.assertNotIn("secret", notify.call_args.args[-1])
 
     def test_reverse_without_verified_sender_does_not_send(self):
@@ -212,7 +354,7 @@ class CompletionTests(unittest.TestCase):
         self.codex.exchange.return_value = {"status":"pending"}
         completion.worker("return01")
         self.assertEqual(self.state(), "queued")
-        self.assertIn("failed", self.codex.exchange.call_args.args[3])
+        self.assertEqual("Claude 执行失败 return01。", self.codex.exchange.call_args.args[3])
         self.codex.exchange.assert_called_once()
 
     def test_reverse_unknown_dispatch_cannot_be_redirected(self):
@@ -240,6 +382,10 @@ class CompletionTests(unittest.TestCase):
         self.assertFalse(matches(tool="create_session"))
         self.assertFalse(matches(rid="other01"))
         f.write_text(call + block("user", type="tool_result", tool_use_id=key))
+        self.assertFalse(matches())
+        f.write_text(block("assistant", type="tool_use", name="mcp__linkora__get_result",
+                           id=key,input={"request_id":"return01"}))
+        self.assertTrue(matches(tool="get_result"))
         self.assertFalse(matches())
 
     def test_only_unique_open_call_can_resolve_a_busy_sender(self):

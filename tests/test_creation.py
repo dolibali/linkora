@@ -91,7 +91,8 @@ class NewSessionTests(unittest.TestCase):
         from core import completion
         origin = "claude_manager:" + str(uuid4())
         payload = json.dumps(["codex", origin, dict(self.args, wait=0)])
-        with patch.object(ClaudeManager, "notify", return_value="delivered") as notify, \
+        with patch.object(ClaudeManager, "notification_ready", return_value=True), \
+                patch.object(ClaudeManager, "notify", return_value="delivered") as notify, \
                 patch.object(completion, "launch") as launch:
             for replay in (False, True):
                 with patch("sys.stdin", io.StringIO(payload)), patch("sys.stdout", io.StringIO()) as out:

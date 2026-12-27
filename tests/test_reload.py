@@ -223,6 +223,7 @@ def notify(self,*a):
     with (ROOT/'notice').open('a') as f:
         print(__version__,file=f)
     return 'delivered'
+Codex.notification_ready = lambda *a: True
 Codex.notify = notify
 Codex.check_thread = lambda *a: None
 Codex.__enter__ = lambda self: self

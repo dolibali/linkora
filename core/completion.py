@@ -1,5 +1,5 @@
 """One local completion receipt to the originating session. No resident service."""
-from contextlib import closing
+from contextlib import closing, ExitStack
 import json
 import os
 import sqlite3
@@ -9,7 +9,7 @@ import threading
 import time
 from uuid import UUID
 
-from adapters.registry import ADAPTERS, from_ledger, resolve_caller, worker_env
+from adapters.registry import ADAPTERS, from_ledger, ledger, resolve_caller, worker_env
 from core.paths import CODE, LEASE
 from core.store import database
 from core.bridge import background_read, request
@@ -117,14 +117,80 @@ def resume(db, rid):
             db.execute("UPDATE notifications SET state='failed' WHERE id=? AND state='watching'", (rid,))
 
 
-def receipt(source, origin, rid, target, status):
-    # Never embed the other model's output in a new prompt. A matching task
-    # can read it as tool data with the same request ID.
-    marker = f"[linkora-result:{rid}]"
-    notice = (f"{marker} {target} {status}. For a matching pending task use get_result "
-              f"target={target} request_id={rid}. Never relay. Otherwise reply OK without tools.")
-    with ADAPTERS[source]() as client:
-        return client.notify(origin, marker, notice)
+def read_result(agent, opts, meta, caller):
+    """Only an explicit read by the originating MCP session can consume a notice."""
+    rid = opts["request_id"]
+    with closing(database()) as db:
+        # No lock is held during I/O. One short lease per overlapping MCP
+        # reader keeps an in-flight long read ahead of the background watcher.
+        row = db.execute("SELECT origin FROM notifications JOIN tickets USING(id) WHERE id=? "
+                         "AND agent=? AND notifications.state IN ('watching','failed')",
+                         (rid, ledger(agent))).fetchone()
+        if not row:
+            return request(agent, **opts)
+        verify_tool = "claudecode/toolUseId" in meta
+        if not verify_tool and not matches_origin(row["origin"], meta, caller, rid):
+            return request(agent, **opts)
+        db.execute("DELETE FROM notification_reads WHERE expires<=unixepoch()")
+        lease = db.execute("INSERT INTO notification_reads(id,expires) VALUES(?,unixepoch()+?)",
+                           (rid, opts.get("wait", 30) + 30)).lastrowid
+        try:
+            data = request(agent, **opts)
+            status = data["status"]
+            final = status == "failed" or status == "done" and "text" in data
+            if final and (not verify_tool or matches_origin(row["origin"], meta, caller, rid)):
+                if db.execute("UPDATE notifications SET state='consumed' WHERE id=? AND state='watching' "
+                              "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?)", (rid, rid, status)).rowcount:
+                    data["notification"] = "consumed"
+            return data
+        finally:
+            db.execute("DELETE FROM notification_reads WHERE token=? AND id=?", (lease, rid))
+
+
+def matches_origin(origin, meta, caller, rid):
+    try:
+        source = resolve_caller(meta, caller)
+        if source == "codex":
+            return origin in (meta["threadId"], f"codex:{meta['threadId']}")
+        if "claudecode/toolUseId" in meta:
+            sid = ADAPTERS[source].notification_origin(meta, "get_result", rid)
+        else:
+            sid = meta["claudecode/sessionId"]
+        return origin == f"{source}:{sid}"
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False  # Unverified reads leave the original notice intact.
+
+
+def receipt(client, origin, rid, target, status):
+    # Use the complete short message as its own acknowledgement marker.
+    label = {"codex": "Codex", "claude_manager": "Claude", "claude_desktop": "Claude"}.get(target, target)
+    notice = f"{label} {'已完成' if status == 'done' else '执行失败'} {rid}。"
+    return client.notify(origin, notice)
+
+
+def claim(db, rid, status, expires, stack, source, sid):
+    # Keep the notice cancellable until the caller is idle. Recheck both
+    # the task and any foreground reader atomically at the dispatch boundary.
+    delay = .5
+    client = None
+    while (left := expires - time.time()) > 0:
+        row = db.execute("SELECT t.state, EXISTS(SELECT 1 FROM notification_reads WHERE id=? AND expires>unixepoch()) "
+                         "FROM notifications n JOIN tickets t USING(id) WHERE id=? AND n.state='watching'",
+                         (rid, rid)).fetchone()
+        if not row or row[0] != status:
+            return None
+        if not row[1]:
+            if client is None:
+                client = stack.enter_context(ADAPTERS[source]())
+            if client.notification_ready(sid, min(30, left)) and db.execute(
+                    "UPDATE notifications SET state='sending' WHERE id=? AND state='watching' AND expires>unixepoch() "
+                    "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?) "
+                    "AND NOT EXISTS(SELECT 1 FROM notification_reads WHERE id=? AND expires>unixepoch())",
+                    (rid, rid, status, rid)).rowcount:
+                return client
+        time.sleep(min(delay, max(0, expires - time.time())))
+        delay = min(10, delay * 2)
+    return None
 
 
 def worker(rid):
@@ -159,21 +225,28 @@ def worker(rid):
                 if not exhausted and status not in ("done", "failed"):
                     state = "cancelled" if status == "abandoned" else "unconfirmed"
                     break
-                # Claim only the state we observed. An exhausted read never sent
-                # anything, so a subsequent verified recovery can rearm its watch.
-                if not db.execute("UPDATE notifications SET state=? WHERE id=? AND state='watching' "
-                                  "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?)",
-                                  ("failed" if exhausted else "sending", rid, rid, status)).rowcount:
-                    if db.execute("SELECT 1 FROM notifications WHERE id=? AND state='watching'", (rid,)).fetchone():
-                        continue  # Another reader recovered or completed this turn.
-                    return
                 if exhausted:
+                    if db.execute("UPDATE notifications SET state='failed' WHERE id=? AND state='watching' "
+                                  "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?)",
+                                  (rid, rid, status)).rowcount:
+                        return
+                else:
+                    with ExitStack() as stack:
+                        client = claim(db, rid, status, job["expires"], stack, source, sid)
+                        if client is not None:
+                            phase = "sending"
+                            state = receipt(client, sid, rid, target, status)
+                            if state == "busy_before_send":
+                                # The caller began a turn between the idle probe and delivery.
+                                db.execute("UPDATE notifications SET state='watching' WHERE id=? AND state='sending'", (rid,))
+                                phase, state = "watching", "expired"
+                                continue
+                            if state == "failed":  # Never retry a possibly accepted write.
+                                state = "unconfirmed"
+                            break
+                if not db.execute("SELECT 1 FROM notifications WHERE id=? AND state='watching'", (rid,)).fetchone():
                     return
-                phase = "sending"
-                state = receipt(source, sid, rid, target, status)
-                if state == "failed":  # Once attempted, delivery cannot be retried safely.
-                    state = "unconfirmed"
-                break
+                # Another reader recovered this turn. Re-read without resending.
         except Exception:
             state = "unconfirmed"
         db.execute("UPDATE notifications SET state=? WHERE id=? AND state=?", (state, rid, phase))

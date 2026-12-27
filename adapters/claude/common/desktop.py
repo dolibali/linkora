@@ -31,9 +31,18 @@ class DesktopAdapter(AbstractContextManager):
                                tool_id=meta.get("claudecode/toolUseId"), tool=name,
                                request_id=request_id)["sid"]
 
-    def notify(self, sid, marker, notice):
+    def notification_ready(self, sid, wait):
         self.runtime.ensure()
-        return self.call("notify", sid=sid, marker=marker, text=notice, wait=120)["status"]
+        ready = self.call("notice_ready", sid=sid, wait=wait)
+        identity = ready["identity"]
+        if getattr(self, "notice_identity", identity) != identity:
+            raise ValueError("session_changed")
+        self.notice_identity = identity
+        return ready["idle"]
+
+    def notify(self, sid, notice):
+        return self.call("notify", sid=sid, marker=notice, text=notice,
+                         identity=self.notice_identity, wait=0)["status"]
 
     def list_models(self):
         from adapters.gui import desktop_operation, inspect_models
