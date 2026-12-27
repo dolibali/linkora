@@ -75,14 +75,10 @@ if [ "$1 $2" = "start Sample" ]; then echo 'proxy blocked private-example' >&2; 
 exit 7
 """)
         fake.chmod(0o700)
-        code = """import runpy,sys
-sys.path.insert(0, ".")
-from adapters.claude.sandboxes.manager import runtime
-runtime.ManagerRuntime.online=lambda self: True
-runtime.ManagerRuntime.start_manager=lambda self: None
-sys.argv=["linkora","serve","claude"]
-runpy.run_path("linkora",run_name="__main__")"""
-        with subprocess.Popen([sys.executable, "-IB", "-c", code], cwd=self.root, text=True,
+        # The adapter runs in a pinned worker. Patch only the copied fixture.
+        with (self.root / "adapters/claude/sandboxes/manager/runtime.py").open("a") as fixture:
+            fixture.write("\nManagerRuntime.online=lambda self: True\nManagerRuntime.start_manager=lambda self: None\n")
+        with subprocess.Popen([sys.executable, "-IB", "linkora", "serve", "claude"], cwd=self.root, text=True,
                               env={**os.environ, "PATH": str(self.root), "LINKORA_CM":str(fake)}, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE) as proc:
             params = {"name": "send_message", "arguments": {"sid": self.sid, "message": "x"}}

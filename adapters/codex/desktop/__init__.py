@@ -5,6 +5,7 @@ import time
 
 from urllib.parse import urlencode, quote
 
+from core.paths import LEASE
 from core.errors import LaunchIssue
 from platforms.apps import command, installation
 from platforms.macos.process import ensure_app, open_app, running
@@ -75,7 +76,8 @@ class Codex(AppServer):
                 complete(turn, status)
 
         try:
-            threading.Thread(target=finish, daemon=True, name="linkora-first-turn").start()
+            # Retiring MCP workers must retain the App Server until its turn ends.
+            threading.Thread(target=finish, daemon=not LEASE, name="linkora-first-turn").start()
         except Exception:
             owner.close()
             raise

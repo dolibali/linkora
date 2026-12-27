@@ -1,4 +1,4 @@
-"""Local desktop controls. A normal queue send never imports or launches this helper."""
+"""Local desktop controls. A normal queue send never launches this helper."""
 from contextlib import contextmanager
 import hashlib
 import json
@@ -8,14 +8,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from core.paths import CODE
 from core.errors import LaunchIssue
 from platforms.apps import installation
 from platforms.macos.process import ROOT, launch_lock
 
-SOURCE = ROOT / "platforms/macos/controls.swift"
-SOURCES = (SOURCE, ROOT / "adapters/claude/common/history.swift", ROOT / "adapters/claude/common/settings.swift",
-           ROOT / "adapters/claude/sandboxes/manager/draft.swift",
-           ROOT / "adapters/codex/desktop/codexSettings.swift")
+SOURCE = CODE / "platforms/macos/controls.swift"
+SOURCES = (SOURCE, CODE / "adapters/claude/common/history.swift", CODE / "adapters/claude/common/settings.swift",
+           CODE / "adapters/claude/sandboxes/manager/draft.swift",
+           CODE / "adapters/codex/desktop/codexSettings.swift")
 CLAUDE = ("claude_manager", "claude_desktop")
 ACTIONS = {
     "accessibility_required": "Allow Accessibility for the local integration in macOS.",

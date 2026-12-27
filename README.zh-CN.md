@@ -34,6 +34,12 @@ Claude 仅支持本地 Code 会话。当前以 macOS 为宿主，Linux 仅用于
 
 如果同时装了两种 Claude，使用 `./linkora setup claude_manager` 或 `./linkora setup claude_desktop` 指定目标。Manager 只有一个账号时自动识别。多个账号时，先设置 `LINKORA_MANAGER_ACCOUNT` 为唯一账号名或 ID。移动项目或 Python 后，需要同步更新两端注册路径。
 
+## 更新
+
+从 0.9.0 起，在注册时使用的目录执行 `git pull --ff-only`。下次查询工具列表或调用工具时，Linkora 会检查本地更新。新版通过启动检查后接收新请求，正在执行的调用、排队消息和回调继续使用原版本。Linkora 不会自行联网下载更新。
+
+从旧版首次升级时，等现有调用结束后，在两端各重连一次 Linkora。以后若更新启动器、注册配置或 Python 路径，或客户端一直显示旧工具列表，也需要重连。详见[更新与回退](docs/guide.zh-CN.md#更新与回退)。
+
 ## 使用提示
 
 - **查找目标**　`list_agents`、`list_models` 和 `list_sessions` 分别查询可用应用、模型和会话。

@@ -4,9 +4,8 @@ from pathlib import Path
 import subprocess
 import time
 
+from core.paths import ROOT
 from core.errors import LaunchIssue
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextmanager

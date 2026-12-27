@@ -8,7 +8,8 @@ import time
 from core.errors import LaunchIssue
 from adapters.registry import manager_account
 from platforms.apps import command, installation
-from platforms.macos.process import ROOT, ensure_app, launch_lock, running
+from platforms.macos.process import ensure_app, launch_lock, running
+from core.paths import CODE
 
 MANUAL = "Open Claude Manager and check the selected account."
 SELECT = "Set LINKORA_MANAGER_ACCOUNT to a unique account name or ID in the MCP environment."
@@ -50,7 +51,7 @@ class ManagerRuntime:
     def run(self, stage, args, *, payload=None, timeout=6):
         cm = self.cli
         try:
-            res = subprocess.run([cm, *args], cwd=ROOT, input=payload or "", text=True,
+            res = subprocess.run([cm, *args], cwd=CODE, input=payload or "", text=True,
                                  errors="replace", capture_output=True, timeout=timeout)
         except FileNotFoundError:
             raise LaunchIssue(stage, "manager_cli_missing", "Check the cm shortcut.") from None

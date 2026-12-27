@@ -34,6 +34,12 @@ Only local Code sessions are supported on the Claude side. Linux support is limi
 
 If both Claude variants are installed, run `./linkora setup claude_manager` or `./linkora setup claude_desktop`. For multiple Manager accounts, set `LINKORA_MANAGER_ACCOUNT` to a unique account name or ID before setup. The generated commands pin the selected ID. Moving the project or Python requires updating the registered paths.
 
+## Updating
+
+From 0.9.0 onward, run `git pull --ff-only` in the registered checkout. The next tool listing or call checks the local revision. New calls use the validated update while active calls, queued messages and callbacks finish on their original code. Linkora never fetches updates itself.
+
+When upgrading from an older version, reconnect Linkora once in each client after active calls finish. Reconnect again if the launcher, registration or interpreter changes, or if a client caches an outdated tool list.
+
 ## Six tools
 
 | Tool | What it does |

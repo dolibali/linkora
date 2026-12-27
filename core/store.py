@@ -1,13 +1,13 @@
 """Process-shared local request ledger. No message bodies."""
 from contextlib import closing
-from pathlib import Path
 import json
 import sqlite3
 import time
 
 from adapters.registry import ledger
+from core.paths import ROOT
 
-STATE = Path(__file__).resolve().parents[1] / ".state"
+STATE = ROOT / ".state"
 QUEUE_TTL = 3600
 
 

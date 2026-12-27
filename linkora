@@ -12,6 +12,16 @@ from adapters import ADAPTERS, destinations, tagged
 
 
 def main():
+    if sys.argv[1:2] == ["_pinned"]:
+        # Keep the same immutable code and shared ledger in detached children.
+        from core.paths import pin
+        pin(int(sys.argv[2]))
+        del sys.argv[1:3]
+
+    if sys.argv[1:2] == ["_worker"]:
+        from mcp.worker import work
+        return work(*json.loads(sys.argv[2]))
+
     # Keep command-line previews, argument parsers and the request DB off the MCP discovery path.
     if sys.argv[1:2] == ["serve"]:
         if sys.argv[2:] in (["-h"], ["--help"]):

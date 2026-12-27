@@ -1,6 +1,5 @@
 """One local completion receipt to the originating session. No resident service."""
 from contextlib import closing
-from pathlib import Path
 import json
 import os
 import sqlite3
@@ -11,6 +10,7 @@ import time
 from uuid import UUID
 
 from adapters.registry import ADAPTERS, from_ledger, resolve_caller, worker_env
+from core.paths import CODE, LEASE
 from core.store import database
 from core.bridge import request
 
@@ -29,10 +29,10 @@ def check_origin(agent, meta, name, request_id, caller=None):
 
 
 def launch(*args, pipe=False):
-    root = Path(__file__).resolve().parents[1]
+    pin = ["_pinned", str(LEASE[0])] if LEASE else []
     channel = subprocess.PIPE if pipe else subprocess.DEVNULL
-    proc = subprocess.Popen([sys.executable, "-IB", str(root / "linkora"), "_notify", *args],
-                            cwd=root, env={**os.environ, **worker_env()}, stdin=channel, stdout=channel, text=True,
+    proc = subprocess.Popen([sys.executable, "-IB", str(CODE / "linkora"), *pin, "_notify", *args],
+                            cwd=CODE, pass_fds=LEASE, env={**os.environ, **worker_env()}, stdin=channel, stdout=channel, text=True,
                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
     threading.Thread(target=proc.wait, daemon=True).start()
     return proc
