@@ -13,7 +13,7 @@ from core import completion
 from adapters.claude.common import messaging as guest
 from adapters.claude.sandboxes.manager import ClaudeManager
 from adapters.codex.desktop import Codex
-from mcp.tools import dispatch, invoke, tools
+from mcp.tools import dispatch, instructions, invoke, tools
 
 
 class CompletionTests(unittest.TestCase):
@@ -39,6 +39,43 @@ class CompletionTests(unittest.TestCase):
     def state(self):
         with closing(bridge.database()) as db:
             return db.execute("SELECT state FROM notifications WHERE id='return01'").fetchone()[0]
+
+    def test_notification_is_opt_in_even_with_valid_metadata(self):
+        for idx, (agent, meta) in enumerate(((self.target, {"threadId": self.caller}),
+                                             ("codex", {"claudecode/sessionId": self.caller}))):
+            self.assertIn("notify=true", instructions(agent))
+            catalog = {t["name"]: t for t in tools(agent)}
+            for name in ("send_message", "create_session"):
+                field = catalog[name]["inputSchema"]["properties"]["notify"]
+                self.assertFalse(field["default"])
+            for explicit in (False, True):
+                args = dict(self.args, request_id=f"optout{idx}{int(explicit)}", sid=str(uuid4()))
+                if explicit:
+                    args["notify"] = False
+                else:
+                    args.pop("notify")
+                with patch.object(Codex, "prepare", return_value="before"), patch.object(completion, "check_origin") as check:
+                    self.codex.exchange.return_value = {"status": "pending"}
+                    result = dispatch(agent, agent, "send_message", args, origin=meta)
+                    self.assertEqual(result["status"], "pending")
+                    self.assertNotIn("notification", result)
+                    check.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_immediate_pending_reads_back_off_and_stop_after_consumption(self):
+        self.send_async()
+
+        def poll(*args):
+            if read.call_count == 3:
+                with closing(store.database()) as db:
+                    db.execute("UPDATE notifications SET state='consumed' WHERE id='return01'")
+            return {"status": "running"}
+
+        with patch.object(completion, "background_read", side_effect=poll) as read, \
+                patch("core.completion.time.monotonic", return_value=0), patch("core.completion.time.sleep") as sleep:
+            completion.worker("return01")
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+        self.codex.exchange.assert_not_called()
 
     def test_require_caller_metadata_before_send(self):
         for origin in (None, {}, {"threadId": self.caller, "claudecode/sessionId": self.caller}):

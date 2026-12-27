@@ -51,7 +51,7 @@ When upgrading from an older version, reconnect Linkora once in each client afte
 | `send_message` | Send a separate task by `sid`, or amend a running task with `follow_up_to`. |
 | `get_result` | Retrieve the reply using the original `request_id`. Supports waiting and pagination. |
 
-For short tasks, set `wait` in seconds. For a longer task, pass `notify=true` and let the original conversation finish its turn. Linkora waits for the original conversation to be idle before sending a brief notice with the request ID. If that session reads the final result with `get_result` before dispatch, the notice is skipped. Notifications require caller metadata and may consume another model turn.
+Notifications are off by default. For a quick reply, set `wait` in seconds. For long reviews, coding or queued/parallel tasks, set `notify=true`. When `notification=watching`, wait for the notice without polling. Linkora waits for the original conversation to be idle before sending a brief notice with the request ID. If that session reads the final result with `get_result` before dispatch, the notice is skipped. Notifications require caller metadata and may consume another model turn.
 
 **Busy sessions.** Independent tasks wait in order and keep their own receipts. To amend a running task, send to the same session with a fresh `request_id` and `follow_up_to` set to the original ID. Read the original result and reuse its callback. Claude may process a late update in the next turn.
 

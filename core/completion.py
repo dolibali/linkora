@@ -207,18 +207,26 @@ def worker(rid):
                 source, sid = "codex", source
             if source == target or source not in ADAPTERS or str(UUID(sid)) != sid:
                 raise ValueError("invalid_notification_route")
-            first = True
+            first, backoff = True, 1
             while (left := job["expires"] - int(time.time())) > 0:
+                started = time.monotonic()
                 if first and job["task_state"] in ("done", "failed", "abandoned"):
                     data = {"status": job["task_state"]}
                 else:
                     data = background_read(target, rid, 600, job["expires"])
                 first = False
                 status = data["status"]
-                if status == "queued":
-                    time.sleep(min(2, left))
-                    continue
-                if status in ("pending", "running") or data.get("reason") == "awaiting_new_session":
+                if status in ("queued", "pending", "running") or data.get("reason") == "awaiting_new_session":
+                    # A reader can return before its long wait (e.g. during binding).
+                    # Never spin on immediate replies or keep retrying a consumed notice.
+                    if not db.execute("SELECT 1 FROM notifications WHERE id=? AND state='watching'", (rid,)).fetchone():
+                        return
+                    elapsed = time.monotonic() - started
+                    if elapsed < backoff:
+                        time.sleep(min(backoff - elapsed, left))
+                        backoff = min(10, backoff * 2)
+                    else:
+                        backoff = 1
                     continue
                 exhausted = (status == "unknown" and data.get("reason") in
                              getattr(ADAPTERS[target], "transient_read_errors", ()))

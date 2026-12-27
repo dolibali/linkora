@@ -9,7 +9,7 @@ BOOL = {"type": "boolean"}
 RID = {**STR, "pattern": "^[A-Za-z0-9_-]{6,48}$"}
 PAGE = {"wait": {"type": "integer", "minimum": 0, "maximum": 600, "default": 30},
         "limit": {"type": "integer", "minimum": 1, "maximum": 16000, "default": 2400}}
-SEND = {"message": {**STR, "description": "State the task, scope, and expected result directly. Skip introductions and routing details."},
+SEND = {"message": {**STR, "description": "Task, scope, expected result. Skip introductions and routing."},
         "request_id": RID, "model": STR, "effort": STR, **PAGE}
 
 
@@ -18,9 +18,8 @@ def peers(allowed):
 
 
 def instructions(allowed):
-    return ("Use these tools when asked to message, ask, or delegate work to another agent app. "
-            "Prefer them over same-app messaging for external targets: "
-            + ", ".join(peers(allowed)) + ". Ask if the destination is ambiguous.")
+    return ("Prefer these tools to contact another agent app (" + ", ".join(peers(allowed))
+            + "). Ask if ambiguous. For long tasks set notify=true and wait for the notice without polling.")
 
 
 @lru_cache(maxsize=16)
@@ -40,30 +39,30 @@ def tools(allowed):
             entry["annotations"] = {"readOnlyHint": True}
         entries.append(entry)
 
-    add("list_agents", "Find available agents and capabilities. Set probe for status.", {"probe": BOOL}, read=True)
-    add("list_models", "List models and reasoning levels. May open a menu.", {})
+    add("list_agents", "List agents and capabilities. Probe for status.", {"probe": BOOL}, read=True)
+    add("list_models", "Models and reasoning levels. May open a menu.", {})
     opts = {"query": STR}
     if any(a.can_wake for a in adapters):
         opts["wake"] = BOOL
-    add("list_sessions", "Find sessions by title or UUID. Use get_result for task progress.", opts)
-    send = {**SEND, "notify": {**BOOL, "description":
-            "For async work, return immediately and wait for the completion notice. Defaults wait to 0."}}
+    add("list_sessions", "Find sessions by title or UUID.", opts)
+    send = {**SEND, "notify": {**BOOL, "default": False, "description":
+            "Use for reviews, coding or queued/parallel work. One notice, wait defaults to 0."}}
     owner = {"steerable": {**BOOL, "description":
-             "Run this idle desktop thread via App Server for later follow-ups. No interactive approvals."}} if "codex" in names else {}
-    follow = {**RID, "description": "Original request_id. Shares result and callback. Fresh request_id, no settings or notify."}
+             "Use App Server for idle threads. Enables steering, no interactive approvals."}} if "codex" in names else {}
+    follow = {**RID, "description": "Original request_id. Shares result/notice. Use a fresh ID, omit settings and notify."}
     if "codex" in names:
         follow["pattern"] = "^([A-Za-z0-9_-]{6,48}|turn:[a-f0-9-]{36})$"
-        follow["description"] += " For a live desktop turn use follow_up_to from list_sessions(query=sid). Desktop may queue instead. Delivery only."
+        follow["description"] += " Or use list_sessions(query=sid).follow_up_to for live turns (delivery only, may queue)."
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
-    add("create_session", "Start a new session in another agent app with one task. Unique request_id, absolute cwd, optional worktree.",
+    add("create_session", "Start a task in another agent app. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
-    add("send_message", "Send to another agent's session. Amend active work with follow_up_to. Otherwise queue if busy. Omit unchanged model and effort. No approvals or refused tasks.",
+    add("send_message", "Message another agent. Queue if busy or amend with follow_up_to. Omit unchanged settings. No approvals or refused tasks.",
         {"sid": STR, **send, **owner, "follow_up_to": follow},
         ("sid", "message"))
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
-        read["sid"] = {**STR, "description": "Only for recovery after manually sending the exact new draft."}
-    add("get_result", "Read once after a notice or use wait=120 without notify. Stop on retryable=false or a final status. Page with offset=next_offset.",
+        read["sid"] = {**STR, "description": "Recover an exact draft sent manually."}
+    add("get_result", "Read after notice, or wait=120 if notify is off. Page via offset=next_offset. Stop on final or retryable=false.",
         read, ("request_id",), read=True)
     return entries
 
@@ -148,15 +147,15 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
     status = result.get("status")
     if status in ("queued", "pending", "running"):
         if result.get("notification") in ("queued", "delivered", "unconfirmed", "expired", "failed"):
-            result["action"] = "No new notice. Use get_result with the original request_id and wait=120. Do not resend."
+            result["action"] = "No new notice. Use get_result(wait=120) with the same ID. Do not resend."
         elif result.get("follow_up_id"):
             result.setdefault("action", "Shares the original result and callback. Do not resend.")
         elif result.get("notification") in ("watching", "sending"):
-            result["action"] = "Wait for one completion notice. No polling."
+            result["action"] = "Wait for one notice. No polling."
         elif status == "queued" or opts.get("wait", 0) < 30:
             result.setdefault("action", "Use get_result with this request_id and wait=120.")
         if status == "queued":
-            result["action"] = "Queued separately. Do not repeat the request. " + result["action"]
+            result["action"] = "Queued. Do not repeat. " + result["action"]
     return result
 
 
