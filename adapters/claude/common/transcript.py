@@ -22,6 +22,7 @@ class Reply:
         self.tool_calls = 0
         self.draft = draft
         self.failure = None
+        self.server_error = False
         self.sid, self.marker = sid, marker
         self.started = False
         self.prompt_at = None
@@ -114,19 +115,28 @@ class Reply:
         if j["type"] == "system":
             if j.get("subtype") == "stop_hook_summary" and not j.get("preventedContinuation"):
                 self.stopped = True
+                if self.server_error:
+                    self.failure = "claude_api_error"
             return
         self.stopped = False
         if j.get("isApiErrorMessage") or j.get("error") in ("rate_limit", "rate_limit_error"):
-            self.failure = "claude_api_error"
+            self.final = None
             detail = str(j.get("error", "")) + " " + str(c)[:512].lower()
             if any(t in detail for t in ("rate_limit", "usage limit", "hit your limit", "rate limit", "额度用完")):
                 self.failure = "claude_usage_limit"
+            elif j.get("error") in ("server_error", "overloaded_error"):
+                # Desktop can continue the same turn after a synthetic stream error.
+                self.server_error = True
+            else:
+                self.failure = "claude_api_error"
             return
         if isinstance(c, list):
             self.tool_calls += sum(b.get("type") == "tool_use" for b in c)
         mid = msg.get("id")
         if not mid:
             return
+        if msg.get("model") != "<synthetic>":
+            self.server_error = False
         blocks = [c] if isinstance(c, str) else [b["text"] for b in c if b.get("type") == "text"]
         self.parts.setdefault(mid, []).extend(blocks)
         self.final = mid if msg.get("stop_reason") == "end_turn" else None

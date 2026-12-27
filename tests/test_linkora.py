@@ -110,6 +110,57 @@ class TranscriptTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "transcript_changed"):
                 read()
 
+    def test_server_error_waits_for_same_turn_recovery(self):
+        from adapters.claude.common import messaging
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "chat"
+        path.touch()
+        req = dict(op="result", sid=SID, marker=TAG, cursor=messaging.checkpoint(path), wait=0)
+        def append(*events):
+            with path.open("a") as f:
+                for row in events:
+                    print(json.dumps(dict(row, sessionId=SID, entrypoint="claude-desktop", uuid=str(uuid4()))), file=f)
+        error = dict(type="assistant", isApiErrorMessage=True, error="server_error",
+                     message={"model":"<synthetic>", "stop_reason":"tool_use", "content":"Connection lost"})
+        append(self.start, error, error, dict(self.stop, preventedContinuation=True))
+        with patch.object(messaging, "local_sessions", return_value=[dict(status="busy")]), \
+                patch.object(messaging, "deliver") as deliver:
+            self.assertEqual(messaging.watch(path, req, None)["status"], "running")
+            messaging.watch(path, dict(req, op="steer", text="edit"), {"status":"busy"})
+            self.assertTrue(deliver.call_args.kwargs["follow_up"])
+            deliver.assert_called_once()
+        def resumed(sid):
+            append(dict(type="assistant", message={"id":"tool", "content":[{"type":"tool_use"}]}),
+                   self.answer, self.stop)
+            return [dict(status="idle")]
+        with patch.object(messaging, "local_sessions", side_effect=resumed) as lookup:
+            result = messaging.watch(path, req, None)
+            self.assertEqual((result["status"], result["text"], result["tool_calls"]), ("done", "hello", 1))
+            self.assertEqual(messaging.watch(path, req, None), result)
+            lookup.assert_called_once_with(SID)
+        with self.assertRaisesRegex(ValueError, "turn_not_active"):
+            messaging.watch(path, dict(req, op="steer"), {"status":"busy"})
+
+    def test_unrecovered_server_error_and_terminal_errors(self):
+        from adapters.claude.common import messaging
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "chat"
+        path.touch()
+        req = dict(op="result", sid=SID, marker=TAG, cursor=messaging.checkpoint(path), wait=0)
+        def read(code, *tail):
+            error = dict(type="assistant", isApiErrorMessage=True, error=code, message={"content":"private"})
+            path.write_text("".join(json.dumps(dict(row, entrypoint="claude-desktop", sessionId=SID,
+                                                   uuid=str(uuid4()))) + "\n" for row in [self.start, error, *tail]))
+            return messaging.watch(path, req, None)
+        with patch.object(messaging, "local_sessions", return_value=[dict(status="idle")]) as lookup:
+            result = read("server_error")
+            self.assertEqual((result["status"], result["reason"]), ("failed", "claude_api_error"))
+            self.assertNotIn("private", str(result))
+            self.assertEqual(read("server_error", self.stop, self.answer)["reason"], "claude_api_error")
+            self.assertEqual(read("authentication_error", self.answer)["reason"], "claude_api_error")
+            self.assertEqual(read("rate_limit_error", self.answer)["reason"], "claude_usage_limit")
+            with self.assertRaisesRegex(ValueError, "interleaved_turn"):
+                read("server_error", dict(type="user", message={"content":"other"}), self.answer, self.stop)
+            lookup.assert_called_once_with(SID)
+
     def test_marker_and_terminal_required(self):
         self.feed(**self.answer)
         self.feed(**self.stop)

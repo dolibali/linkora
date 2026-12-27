@@ -284,6 +284,14 @@ def interrupted_after_restart(reply):
         return False
 
 
+def failed_reply(reason):
+    action = ("A new human turn interrupted result tracking. Do not resend. New tasks can queue."
+              if reason == "interleaved_turn" else
+              "Check the original Claude session. Do not automatically retry.")
+    return {"status": "failed", "reason": reason, "delivery": "received",
+            "action": action}
+
+
 def watch(path, req, target):
     # Nonblocking reads need no kernel watcher or extra descriptor.
     with (ipc().watch_file(path) if req["wait"] else nullcontext()) as changed:
@@ -329,11 +337,7 @@ def watch(path, req, target):
                         state = checkpoint(path)
                         require(state[:2] == identity and state[2] >= stream.tell(), "transcript_changed")
                     if reply.failure:
-                        action = ("A new human turn interrupted result tracking. Do not resend. New tasks can queue."
-                                  if reply.failure == "interleaved_turn" else
-                                  "Check the original Claude session. Do not automatically retry.")
-                        return {"status": "failed", "reason": reply.failure, "delivery": "received",
-                                "action": action}
+                        return failed_reply(reply.failure)
                     if answer:
                         return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls,
                                 **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
@@ -352,7 +356,19 @@ def watch(path, req, target):
                         return {"status": "failed", "reason": "turn_interrupted", "delivery": "received",
                                 "action": "Interrupted after restart. Do not replay. Send new work with a fresh request_id."}
                     remounted = False
+                if reply.server_error and not line:
+                    # Only inspect live state at EOF. A retry may have appended
+                    # progress while we checked, even if the session is now idle.
+                    if [r["status"] for r in local_sessions(reply.sid)] == ["idle"]:
+                        state = checkpoint(path)
+                        require(state[:2] == identity, "transcript_changed")
+                        if state[2] != stream.tell():
+                            continue
+                        return failed_reply("claude_api_error")
                 left = deadline - time.monotonic()
+                if reply.server_error and left > 0:
+                    changed(min(left, 10))  # Idle transitions may not append a stop hook.
+                    continue
                 if left <= 0 or not changed(left):
                     if req.get("op") == "notify":
                         return {"status": "unconfirmed"}
