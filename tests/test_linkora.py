@@ -32,6 +32,38 @@ class TranscriptTests(unittest.TestCase):
         record = dict(entrypoint="claude-desktop", sessionId=SID, uuid=str(uuid4()))
         self.reader.feed({**record, **event})
 
+    def test_guest_notice_rechecks_duplicate_process_records(self):
+        from adapters.claude.common import messaging
+        row = dict(pid=1, status="idle")
+        req = dict(sid=SID, op="notice_ready", wait=0)
+        with patch.object(messaging.sys, "platform", "linux"), \
+                patch.object(messaging, "local_sessions", return_value=[row, dict(pid=2)]), \
+                patch.object(messaging, "resolve", return_value=[row]) as resolve:
+            self.assertEqual(messaging.notify(req)["identity"][0], 1)
+            resolve.return_value = [row, dict(pid=2)]
+            with self.assertRaisesRegex(ValueError, "session_not_active"):
+                messaging.notify(req)
+
+    def test_early_amendment_waits_only_for_original_append(self):
+        from contextlib import nullcontext
+        from adapters.claude.common import messaging
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture.jsonl"
+        path.touch()
+        req = dict(op="steer", sid=SID, wait=2, marker=TAG, text="update", cursor=messaging.checkpoint(path))
+        def append(left):
+            self.assertTrue(0 < left <= 2)
+            path.write_text(json.dumps(dict(self.start, entrypoint="claude-desktop", sessionId=SID,
+                                            uuid=str(uuid4()))) + "\n")
+            return True
+        with patch.object(messaging.ipc(), "watch_file", return_value=nullcontext(append)), \
+                patch.object(messaging, "deliver") as deliver:
+            self.assertEqual(messaging.watch(path, req, {"status":"busy"})["status"], "pending")
+            deliver.assert_called_once()
+            path.write_text("")
+            with self.assertRaisesRegex(ValueError, "turn_not_ready"):
+                messaging.watch(path, dict(req, wait=0), {"status":"busy"})
+            deliver.assert_called_once()
+
     def test_guest_remount_only_allows_matching_read(self):
         from adapters.claude.common import messaging
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "fixture.jsonl"

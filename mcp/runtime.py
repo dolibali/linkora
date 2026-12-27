@@ -79,7 +79,7 @@ def spawn(files, allowed, caller):
         if not select.select([proc.stdout], [], [], 5)[0]:
             raise TimeoutError("worker_start_timeout")
         ready = json.loads(proc.stdout.readline())
-        if (not isinstance(ready, dict) or ready.get("protocol") != 1
+        if (not isinstance(ready, dict) or ready.get("protocol") != (2 if caller == "@shared" else 1)
                 or not isinstance(ready.get("version"), str) or not isinstance(ready.get("instructions"), str)
                 or not isinstance(ready.get("tools"), list) or not ready["tools"]
                 or not all(isinstance(t, dict) and isinstance(t.get("name"), str)

@@ -197,7 +197,8 @@ ticket=$(uuidgen)
 ## 架构与边界
 
 ```text
-linkora → mcp/server.py        保持客户端连接，按需检查版本
+linkora → mcp/hub.py           本机服务自动启动，接收各客户端的 stdio 管道
+        → mcp/server.py        隔离每条连接的请求、取消和目标，按需检查版本
         → mcp/runtime.py       创建代码副本，启动和回收工作进程
         → mcp/worker.py        调用 mcp/tools.py，验证参数和目标白名单
         → core/                首轮提交、续聊、去重、结果、回调、工作区
@@ -234,7 +235,9 @@ Codex 插话 → 原任务连接或已验证的本机共享 App Server → turn/
 新 Claude 会话 → Code 草稿 → 本地控件核对并发送 → 首条消息摘要匹配 → 结果
 ```
 
-- Python 3.11+，基础功能无第三方 Python 依赖，共享 App Server 插话按需加载 websockets，本地界面控制使用 macOS 自带框架。stdio，按客户端启动。无监听端口，等待由程序负责。请求结束后释放本次读取进程。工具内部重试查询，发送动作不自动重试。
+- Python 3.11+，基础功能无第三方 Python 依赖，共享 App Server 插话按需加载 websockets，本地界面控制使用 macOS 自带框架。MCP 继续使用 stdio，无网络监听端口。
+- 从 0.10.0 起，新连接按系统用户、安装目录、Python 路径、主目录、CODEX_HOME 和 LINKORA_* 环境配置共享服务。旧连接保留原启动器，正常重连后自动加入。客户端只在启动时通过私有 Unix 套接字移交两条管道，随后由系统的 `/bin/cat` 等待连接关闭，不转发消息。无法连接共享服务时，启动器在移交前可退回单连接模式。
+- 只列工具时无需启动执行进程。各连接共用当前版本的一个工作进程，空闲 60 秒后回收。最后一条连接断开约 3 秒后服务退出。热更新期间新旧进程可短暂并存。排队、持有 Codex 轮次和异步回调仍可启动独立的短期进程，以便客户端断开后继续完成。工具内部重试查询，发送动作不自动重试。
 - `core/bridge.py` 和 `core/store.py` 管请求号、分页和单会话在途约束。SQLite 在 `.state/requests.db` 记录会话 ID、请求号、正文摘要、游标、状态和时间，待绑定草稿还会记录选定的工作目录，自动发送时暂存已有 Claude 会话 ID 用于排除旧会话，未缓存正文和回答。保留记录用于去重。不要共享这个目录。源客户端仍按各自规则保存完整历史。Codex CLI 的 --message 会让短时进程参数包含正文，不要传密码或密钥。
 - `adapters/codex/` 使用官方 [queue](https://learn.chatgpt.com/docs/cli/reference) 和 [App Server](https://developers.openai.com/codex/app-server/)。只有持有任务的进程在执行期间监听私有 Unix 套接字，按 `expectedTurnId` 校验插话。查询靠请求标记和新轮次匹配，首次发现最多向前查 24 轮。完成后按 turnId 回读。没有确认时不猜测。
 - `adapters/claude/common/` 的收发模块对接 [Claude 跨会话消息收件箱](https://code.claude.com/docs/en/cross-session-messaging)。投递前检查账号内会话 UUID、运行实例、Socket 所有者及对端进程。未读取登录令牌。遵守接收端策略，不跳过审批。注册文件、具体帧、transcript 标记属于版本相关实现，升级后应复验。按投递方式匹配 peer 记录或输入框正文，再检查 end_turn 的非空文本和 stop_hook_summary。返回正文和本轮工具调用数，不返回工具内容及思考块。遇到不匹配的交错会话、文件轮转或异常时优先停止。

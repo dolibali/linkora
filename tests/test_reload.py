@@ -1,5 +1,6 @@
 """Exercise the actual stdio launcher and worker processes using offline adapter fixtures."""
 import json
+from io import StringIO
 from contextlib import closing
 import os
 from pathlib import Path
@@ -10,9 +11,33 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from mcp.runtime import sources
+
+
+class HubTests(unittest.TestCase):
+    def test_endpoint_separates_installations_and_accounts(self):
+        from mcp import hub
+        with patch.dict(os.environ, {"LINKORA_MANAGER_ACCOUNT": "one"}):
+            first = hub.endpoint()
+            with patch.dict(os.environ, {"TMPDIR": "/different"}):
+                self.assertEqual(first, hub.endpoint())
+            with patch.object(hub, "ROOT", Path("/another/checkout")):
+                self.assertNotEqual(first, hub.endpoint())
+            os.environ["LINKORA_MANAGER_ACCOUNT"] = "two"
+            self.assertNotEqual(first, hub.endpoint())
+
+    def test_unavailable_rendezvous_falls_back_before_reading_input(self):
+        from mcp import hub
+        source = StringIO(json.dumps(dict(jsonrpc="2.0", id=1, method="tools/list")) + "\n")
+        sink = StringIO()
+        with patch.object(hub, "connect", side_effect=PermissionError), \
+                patch.object(sys, "stdin", source), patch.object(sys, "stdout", sink):
+            hub.serve(("codex",), "claude_manager")
+        result = json.loads(sink.getvalue())["result"]
+        self.assertEqual(len(result["tools"]), 6)
 
 
 class ReloadTests(unittest.TestCase):
@@ -92,6 +117,51 @@ ClaudeManager.list_models = lambda self: dict(revision=pause('waiting'))
         while not predicate():
             self.assertLess(time.monotonic(), end)
             time.sleep(.025)
+
+    def test_clients_share_worker_not_ids_routes_or_release_changes(self):
+        self.append("adapters/codex/desktop/__init__.py", """
+from core.fixture import os, __version__
+Codex.label = __version__ + "/" + str(os.getpid())
+""")
+        self.install(2)
+        with subprocess.Popen([sys.executable, "-IB", "linkora", "serve", "codex"], cwd=self.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+            def call(i, name="list_agents", **args):
+                params = dict(name=name, arguments=args)
+                print(json.dumps(dict(jsonrpc="2.0", id=i, method="tools/call", params=params)),
+                      file=peer.stdin, flush=True)
+                self.assertTrue(select.select([peer.stdout], [], [], 6)[0])
+                row = json.loads(peer.stdout.readline())
+                self.assertEqual(row["id"], i)
+                return json.loads(row["result"]["content"][0]["text"])
+
+            self.send(1, name="list_models", target="claude_manager")
+            self.wait_for(lambda: (self.root/"waiting").exists())
+            pid = (self.root/"waiting").read_text()
+            only, = call(1)["agents"]
+            self.assertEqual(only["name"], "fixture-2/" + pid)
+            self.assertEqual(call(2, "list_models", target="claude_manager")["error"], "target_not_enabled")
+            self.assertIsNone(peer.poll())
+            self.install(3)
+            latest = call(3)["agents"][0]["name"]
+            self.assertTrue(latest.startswith("fixture-3/"))
+            self.assertNotEqual(latest.split("/")[1], pid)
+            self.send(2)
+            self.assertEqual(self.result(2)["agents"][1]["name"], latest)
+        (self.root/"release").touch()
+        self.assertEqual(self.result(1)["revision"], "fixture-2")
+        self.send(3)
+        self.assertEqual(self.result(3)["agents"][1]["name"], latest)
+        self.assertIsNone(self.p.poll())
+
+    def test_legacy_worker_wire_format(self):
+        # Pre-sharing launchers can load this revision while still connected.
+        cmd = [sys.executable, "-IB", "linkora", "_worker", json.dumps([["claude_manager"], None])]
+        body = json.dumps([4, dict(name="list_agents")]) + "\n"
+        ready, response = subprocess.check_output(cmd, input=body, text=True, cwd=self.root, timeout=8).splitlines()
+        self.assertEqual(json.loads(ready)["protocol"], 1)
+        token, data, error = json.loads(response)
+        self.assertEqual((token, error, data["agents"][0]["name"]), (4, False, "fixture-1"))
 
     def test_inflight_result_and_schema_change_share_the_original_connection(self):
         self.send(1, "tools/list")

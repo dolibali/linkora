@@ -238,6 +238,13 @@ def origin(req):
     return {"sid": candidates[0]["sessionId"]}
 
 
+def same_process(initial):
+    current = json.loads((HOME / "sessions" / f"{initial['pid']}.json").read_bytes())
+    require(all(current.get(k) == initial.get(k) for k in
+                ("pid", "procStart", "sessionId", "messagingSocketPath", "entrypoint")), "session_changed")
+    return current
+
+
 def wait_idle(initial, seconds, reason):
     # Watch the same registered process locally, without restarting the guest CLI.
     current = initial
@@ -248,9 +255,7 @@ def wait_idle(initial, seconds, reason):
         require(current.get("status") == "busy" and left > 0, reason)
         time.sleep(min(left, delay))
         delay = min(2, delay * 1.6)
-        current = json.loads((HOME / "sessions" / f"{initial['pid']}.json").read_bytes())
-        require(all(current.get(k) == initial.get(k) for k in
-                    ("pid", "procStart", "sessionId", "messagingSocketPath", "entrypoint")), "session_changed")
+        current = same_process(initial)
     return current
 
 
@@ -258,6 +263,9 @@ def notify(req):
     sid = req["sid"]
     probe = req.get("op") == "notice_ready"
     rows = list(local_sessions(sid)) if probe else resolve(sid)
+    # A recycled guest PID can leave a second, stale entry after a restart.
+    if probe and len(rows) > 1 and sys.platform == "linux":
+        rows = resolve(sid)
     require(len(rows) == 1, "session_not_active")
     identity = [rows[0]["pid"], rows[0].get("procStart"), rows[0].get("messagingSocketPath")]
     require(req.get("identity", identity) == identity, "session_changed")
@@ -356,7 +364,13 @@ def watch(path, req, target):
                         return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls,
                                 **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
                 if req["op"] == "steer":
+                    # A fast second call can beat the inbox transcript append.
+                    left = deadline - time.monotonic()
+                    if not reply.started and changed and left > 0 and changed(left):
+                        continue
                     require(reply.started and not reply.stopped and not reply.follow, "turn_not_ready")
+                    if target["status"] == "idle":
+                        target = same_process(target)
                     deliver(target, req["text"], path, [*identity, stream.tell()], follow_up=True)
                     return {"status": "pending", "delivery": "unconfirmed"}
                 if remounted:

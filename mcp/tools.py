@@ -1,4 +1,4 @@
-"""Public MCP contract. Routing is restricted to the destinations of this process."""
+"""Public MCP contract. Routing is restricted to the destinations of each connection."""
 from functools import lru_cache
 
 from adapters.registry import ADAPTERS, TARGETS, tagged

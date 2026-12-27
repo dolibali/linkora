@@ -38,7 +38,9 @@ If both Claude variants are installed, run `./linkora setup claude_manager` or `
 
 From 0.9.0 onward, run `git pull --ff-only` in the registered checkout. The next tool listing or call checks the local revision. New calls use the validated update while active calls, queued messages and callbacks finish on their original code. Linkora never fetches updates itself.
 
-When upgrading from an older version, reconnect Linkora once in each client after active calls finish. Reconnect again if the launcher, registration or interpreter changes, or if a client caches an outdated tool list.
+Starting with 0.10.0, new connections from the same installation and account configuration automatically share a local service. Existing stdio registrations still work. Each client keeps a small waiting process. The shared execution worker stops after 60 idle seconds, and the service exits a few seconds after the last disconnect. Queued jobs and callbacks can finish independently.
+
+Existing connections keep their launcher until the next reconnect. Let them reconnect naturally, or reconnect Linkora after active calls finish to pick up a new launcher, registration, interpreter or cached tool list.
 
 ## Six tools
 

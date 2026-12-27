@@ -36,22 +36,35 @@ def work(allowed, caller):
         compile(source.read_bytes(), str(source), "exec")
     if not all(path.is_file() for path in gui.SOURCES):
         raise ValueError("missing_desktop_assets")
+    shared = caller == "@shared"
     allowed = tuple(allowed)
-    for target in allowed:
+    for target in (ADAPTERS if shared else allowed):
         ADAPTERS[target]
-    print(json.dumps(dict(protocol=1, version=__version__, tools=tools(allowed),
-                          instructions=instructions(allowed))), flush=True)
+
+    def catalog(names):
+        return dict(protocol=2 if shared else 1, version=__version__, tools=tools(names),
+                    instructions=instructions(names))
+    print(json.dumps(catalog(allowed)), flush=True)
     lock = threading.Lock()
 
-    def run(token, params):
+    def run(token, params, names, origin):
         try:
-            data, error = call(allowed, caller, params)
+            data, error = (catalog(names), False) if params is None else call(names, origin, params)
             response = json.dumps([token, data, error], ensure_ascii=False, separators=(",", ":"))
         except Exception:
             response = json.dumps([token, {"error": "result_unconfirmed"}, True])
         with lock:
             print(response, flush=True)
 
+    running = []
     for line in sys.stdin:
-        token, params = json.loads(line)
-        threading.Thread(target=run, args=(token, params)).start()
+        if shared:
+            token, params, names, origin = json.loads(line)
+        else:  # Existing launchers can still hot-load this worker.
+            (token, params), names, origin = json.loads(line), allowed, caller
+        thread = threading.Thread(target=run, args=(token, params, tuple(names), origin))
+        thread.start()
+        running = [t for t in running if t.is_alive()] + [thread]
+    # Drain before Python shutdown so a call can still start a queue or callback.
+    for thread in running:
+        thread.join()

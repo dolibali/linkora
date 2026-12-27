@@ -210,7 +210,7 @@ class DesktopAdapter(AbstractContextManager):
     def steer(cls, sid, parent, cursor, message):
         with cls() as client:
             client.runtime.ensure()
-            return client.call("steer", sid=sid, marker="", cursor=cursor, text=message, wait=0)
+            return client.call("steer", sid=sid, marker="", cursor=cursor, text=message, wait=2)
 
     def exchange(self, sid, marker, cursor, text, wait):
         if not text:
