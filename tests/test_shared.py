@@ -21,6 +21,8 @@ class SharedTurnTests(unittest.TestCase):
         self.args = dict(sid=self.sid, request_id="update01", message="check also",
                          follow_up_to="turn:" + self.turn)
         self.enterContext(patch.object(shared, "endpoint", return_value="fixture"))
+        # Never launch a real reader for a simulated foreign or missing server.
+        self.enterContext(patch.object(Codex, "cli", side_effect=FileNotFoundError()))
         self.conn = self.enterContext(patch.object(shared, "connect"))
         self.ws = self.conn.return_value.__enter__.return_value
         self.thread = dict(id=self.sid, source="vscode", status={"type":"active"})

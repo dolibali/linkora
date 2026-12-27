@@ -53,7 +53,7 @@ def tools(allowed):
     follow = {**RID, "description": "Original request_id. Shares result and callback. Fresh request_id, no settings or notify."}
     if "codex" in names:
         follow["pattern"] = "^([A-Za-z0-9_-]{6,48}|turn:[a-f0-9-]{36})$"
-        follow["description"] += " For a live desktop turn use follow_up_to from list_sessions(query=sid). Delivery only."
+        follow["description"] += " For a live desktop turn use follow_up_to from list_sessions(query=sid). Desktop may queue instead. Delivery only."
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
     add("create_session", "Start a new session in another agent app with one task. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
@@ -143,6 +143,8 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
         result = read_result(agent, opts, origin, caller)
     else:
         result = deliver(agent, name, opts)
+    if result.get("delivery") == "native_queue":
+        return result
     status = result.get("status")
     if status in ("queued", "pending", "running"):
         if result.get("notification") in ("queued", "delivered", "unconfirmed", "expired", "failed"):

@@ -37,7 +37,7 @@
 ```
 
 - 补充消息的 `request_id` 用于去重。返回的 `follow_up_id` 对应这次补充，`request_id` 仍指向原任务。投递不明时只查原号。任务已结束、尚未开始或目标不匹配时停止，不自动转成新任务。
-- 收到 `queued` 说明独立任务已入队，重复发送可能导致任务执行两次。若 Codex 明确返回 `steerable=false` 且 `delivery=not_sent`，可保留原目标、`sid` 和正文，用新请求号调用 `send_message`，省略 `follow_up_to` 和 `steerable`。空闲时直接发送。若升级后工具仍看不到 `follow_up_to`，请重连 MCP。
+- 收到 `queued` 说明消息已入队，重复发送可能导致任务执行两次。若 Codex 明确返回 `steerable=false` 且 `delivery=not_sent`，可保留原目标、`sid` 和正文，用新请求号调用 `send_message`，省略 `follow_up_to` 和 `steerable`。空闲时直接发送。若升级后工具仍看不到 `follow_up_to`，请重连 MCP。
 - Claude 按完整正文摘要核对补充。原轮处理时返回 `follow_up=in_turn`。刚好跨过结束边界时，等下一轮收到同一补充再返回 `follow_up=next_turn`。其他交错消息仍会停止匹配。
 - 已确认收件后，若用户在界面发起不同轮次，原号返回 `failed`、`interleaved_turn`、`delivery=received`。这表示无法继续归属回复，任务本身可能仍在执行。后续任务仍可排队。
 - Claude Manager 沙箱重启后，即使文件编号改变，Linkora 也会在原记录位置核对会话 ID、来源和完整正文摘要。确认原任务已收件、没有完成且原进程已退出时，返回 `failed`、`turn_interrupted`、`delivery=received`。后续独立请求可继续发送，原任务不会重发。已确认的中断按原请求号保存。
@@ -45,9 +45,11 @@
 - 独立任务排到队首时，Linkora 会检查同一会话最近一轮是否误报失败。只有能核对原消息的异常请求才会触发后台回读，无需 Agent 主动查询。恢复后沿用原请求号和通知设置，后续任务按顺序等待。
 - 若旧版本误报失败，原通知已排队、已送达或投递不明时，恢复后不会再通知一次。请用原请求号调用 `get_result(wait=120)`。只有能确认通知未发出且仍在原等待期限内时才恢复监听。
 - 遇到旧请求 `unknown`，新请求先触发一次只读核验。仍无法核实时返回 `blocked_by`。若同时收到 `retryable=false`，请停止轮询并报告原请求号和投递状态。沙箱临时断开时，仍运行的队列和回调进程只对临时连接错误做最多五次退避回读，不重试发送。
-- Codex 新建任务由 Linkora 的 App Server 连接持有。续聊默认在此类会话上尝试恢复原设置，其他现有桌面会话默认走官方队列。需要保证可插话时，在**首次发送**时传 `steerable=true`。若桌面端已持有写入权，会在发送前返回 `desktop_owns_thread`。需要桌面交互审批时可指定 `steerable=false` 使用队列。已有 Linkora 请求时，优先用原请求号插话。若原连接不可达，Linkora 只在共享服务上核实原消息标记和当前轮次后发送。
-- 对没有原请求号的 Codex 任务，调用 `list_sessions(query="<完整会话 UUID>")`。若返回 `follow_up_to`，将这个值（`turn:<轮次 UUID>`）连同同一 `sid`、新请求号和补充正文传给 `send_message`。返回 `accepted` 只表示该轮已接受补充，结果留在原会话，不新建任务或回调。切换轮次后旧值失效。投递不明时不要重发。
-- 该扩展要求持有目标轮次的 Codex App Server 已开放本机 Unix 控制套接字，且注册 MCP 的 Python 可加载可选的 `websockets>=15`。Linkora 不启动共享服务，不抢占桌面写入权。连接不到该服务时，仍可给 Linkora 持有的任务插话，其他独立任务可以排队。
+- Codex 新建任务由 Linkora 的 App Server 连接持有。续聊默认在此类会话上尝试恢复原设置，其他现有桌面会话默认走官方队列。需要保证可插话时，在**首次发送**时传 `steerable=true`。若桌面端已持有写入权，会在发送前返回 `desktop_owns_thread`。需要桌面交互审批时可指定 `steerable=false` 使用队列。已有 Linkora 请求时，优先用原请求号插话。插话时先核对原消息标记或轮次编号。
+- 对没有原请求号的 Codex 任务，调用 `list_sessions(query="<完整会话 UUID>")`。若返回 `follow_up_to`，将这个值（`turn:<轮次 UUID>`）连同同一 `sid`、新请求号和补充正文传给 `send_message`。返回 `delivery=accepted` 只表示该轮已接受补充，结果留在原会话，不新建任务或回调。切换轮次后旧值失效。投递不明时不要重发。
+- Linkora 优先使用原任务连接，再尝试已有的本机共享 App Server（Unix 控制套接字，可选依赖 `websockets>=15`）。不会启动共享服务或抢占桌面写入权。直连提交后的回执不明时不会再入队。
+- 若没有可用连接，且当前版本支持实验性 `thread/queue` 接口，Linkora 用独立读取连接核对轮次并显式入队一次。桌面设置「排队」和「插话」影响输入框的回车行为，这里不模拟回车。仅当窗口已经显示目标会话、标题和排队正文唯一匹配、轮次未变且辅助功能可用时，才尝试一次后台「引导」。不切换窗口或会话，不动鼠标和剪贴板。独立任务及完成通知不走此路径。
+- 回执以 `delivery` 为准。原轮次中查到对应消息 ID 才确认插话。`native_queue` 表示核验时仍在 Codex 队列，`next_turn` 表示已经单独开轮，`unconfirmed` 表示投递结果不明。都不要补发。补充消息不创建独立回调，原任务的回调仍只报告原任务。用相同请求号重试只回放回执，不跟踪后续手动操作。
 - 同一会话最多等待 8 条独立任务，按入队顺序发送，其他会话可并行。等待上限 1 小时。正文只保留在临时工作进程内，重启后不会重发。上一请求投递不明时，先核对原号。仅在确认放弃时用 CLI 的 `abandon` 解除等待，已经投递的任务不会撤回。
 
 ### 双向自动回调
@@ -227,6 +229,7 @@ Codex MCP → linkora serve claude_manager → 校验 Manager 会话 → 后台�
 Claude Code → cm-mcp → linkora serve codex → codex queue --thread 或 thread/resume
                                          ← App Server 分页回读
 Codex 插话 → 原任务连接或已验证的本机共享 App Server → turn/steer
+          ↳ 连接不可用且尚未发送 → 核对轮次 → 单次入队 → 匹配后后台引导 → 按消息 ID 核验
 新 Codex 会话 → App Server → thread/start → 校验 → turn/start → 结果
 新 Claude 会话 → Code 草稿 → 本地控件核对并发送 → 首条消息摘要匹配 → 结果
 ```

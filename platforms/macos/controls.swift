@@ -841,6 +841,11 @@ struct Main {
                 FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: result))
                 return
             }
+            if req.operation == "steer" {
+                try CodexSteer.run(req)
+                FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["status":"verified","via":"ax"]))
+                return
+            }
             if req.operation == "idle" {
                 let viewerPath = try req.applicationPath()
                 var snapshot = try await withDesktopRetry { _ in try await DesktopIdle.wait() }

@@ -39,7 +39,8 @@ class AppServer:
         from platforms.apps import command
         return command("codex", "LINKORA_CODEX", lambda: ())
 
-    def __init__(self):
+    def __init__(self, *, experimental=False):
+        self.experimental = experimental
         self.seq = 0
         self.buf = bytearray()
         self.p = None
@@ -53,7 +54,8 @@ class AppServer:
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, bufsize=0)
         try:
-            self.rpc("initialize", clientInfo={"name": "linkora", "version": __version__})
+            caps = {"capabilities": {"experimentalApi": True}} if self.experimental else {}
+            self.rpc("initialize", clientInfo={"name": "linkora", "version": __version__}, **caps)
             self.p.stdin.write(b'{"method":"initialized","params":{}}' + b"\n")
         except BaseException:
             self.__exit__()

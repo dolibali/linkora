@@ -52,6 +52,8 @@ final class HistoryFixture: HistoryNavigator {
 @main
 struct Test {
     @MainActor static func main() async throws {
+        precondition(CodexSteer.isSteer("引导") && CodexSteer.isSteer("Steer"))
+        precondition(!CodexSteer.isSteer("Send") && !CodexSteer.isSteer("取消"))
         var attempts = 0
         let outcome = try await withDesktopRetry { attempt in
             attempts += 1

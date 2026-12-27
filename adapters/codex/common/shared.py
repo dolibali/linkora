@@ -46,8 +46,12 @@ def active(sid, *, parent=None, message=None):
             rpc(ws, 1, "initialize", clientInfo={"name": "linkora", "version": __version__})
             ws.send('{"method":"initialized","params":{}}')
             thread = rpc(ws, 2, "thread/read", threadId=sid, includeTurns=False)["thread"]
-            if (thread["id"] != sid or not AppServer.supports(thread) or thread["status"]["type"] != "active"):
+            if thread["id"] != sid or not AppServer.supports(thread):
+                return queue_hint("turn_not_verified")
+            if thread["status"]["type"] == "notLoaded":
                 return queue_hint("steer_owner_unavailable")
+            if thread["status"]["type"] != "active":
+                return queue_hint("turn_not_active")
             exact = parent and parent.startswith("turn:")
             rows = rpc(ws, 3, "thread/turns/list", threadId=sid, limit=1,
                        itemsView="summary" if parent and not exact else "notLoaded")["data"]

@@ -16,7 +16,7 @@ from platforms.macos.process import ROOT, launch_lock
 SOURCE = CODE / "platforms/macos/controls.swift"
 SOURCES = (SOURCE, CODE / "adapters/claude/common/history.swift", CODE / "adapters/claude/common/settings.swift",
            CODE / "adapters/claude/sandboxes/manager/draft.swift",
-           CODE / "adapters/codex/desktop/codexSettings.swift")
+           CODE / "adapters/codex/desktop/codexSettings.swift", CODE / "adapters/codex/desktop/codexSteer.swift")
 CLAUDE = ("claude_manager", "claude_desktop")
 ACTIONS = {
     "accessibility_required": "Allow Accessibility for the local integration in macOS.",

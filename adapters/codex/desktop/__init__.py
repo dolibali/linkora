@@ -10,6 +10,8 @@ from core.errors import LaunchIssue
 from platforms.apps import command, installation
 from platforms.macos.process import ensure_app, open_app, running
 from ..common.app_server import AppServer
+from . import queued_steer
+
 
 def desktop():
     return installation("codex")
@@ -55,10 +57,25 @@ class Codex(AppServer):
         rows = super().sessions(history=history, wake=wake, sid=sid)
         if sid and rows:
             from ..common.shared import active
-            ref = active(sid).get("follow_up_to")
+            result = active(sid)
+            ref = result.get("follow_up_to")
             if ref:
                 rows[0]["follow_up_to"] = ref
+            elif queued_steer.available(result):
+                try:
+                    head = queued_steer.unfinished(self.turns(sid)["data"])
+                except (ValueError, OSError, EOFError):
+                    return rows
+                if head:
+                    rows[0].update(follow_up_to="turn:" + head["id"], steering="queue_then_steer")
         return rows
+
+    @classmethod
+    def steer(cls, sid, parent, cursor, message):
+        result = super().steer(sid, parent, cursor, message)
+        if queued_steer.available(result):
+            return queued_steer.amend(cls, sid, parent, message, result)
+        return result
 
     def list_models(self):
         return {"models": self.models()}
@@ -137,10 +154,7 @@ class Codex(AppServer):
         if not self.observed:
             self.observed = self.check_thread(sid)
         rows = self.turns(sid)["data"]
-        # A separate stdio reader can see another writer's unfinished
-        # turn as interrupted without a completion timestamp.
-        if rows and (rows[0]["status"] == "inProgress" or
-                     rows[0]["status"] == "interrupted" and rows[0].get("completedAt") is None):
+        if queued_steer.unfinished(rows):
             return False
         self.notice_cursor = rows[0]["id"] if rows else ""
         return True
