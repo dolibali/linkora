@@ -13,6 +13,26 @@ from core.store import QUEUE_TTL, database, notification, reserve
 from core.errors import LaunchIssue
 
 
+def receipt_error(reason):
+    return {"reason": reason, "retryable": False,
+            "action": "Cannot verify the original turn. Stop polling. Do not resend or use the UI. Report the request ID."}
+
+
+def background_read(agent, rid, wait, deadline):
+    """Give a restarting guest a bounded grace period. Never replay a write."""
+    for delay in (0, 2, 6, 15, 30, 60):
+        if delay:
+            if time.time() + delay >= deadline:
+                break
+            time.sleep(delay)
+        left = max(0, int(deadline - time.time()))
+        data = request(agent, request_id=rid, wait=min(wait, left), limit=1)
+        if (data.get("status") != "unknown"
+                or data.get("reason") not in getattr(ADAPTERS[agent], "transient_read_errors", ())):
+            break
+    return data
+
+
 def sessions(agent, query="", *, wake=False, history=False, sid=None):
     if wake and not TARGETS[agent].can_wake:
         raise ValueError("unsupported_wake_target")
@@ -152,9 +172,12 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             active = head()
             if can_queue and active and active["state"] == "unknown":
                 # Recover an older ambiguous receipt once, read-only. No replay.
-                request(agent, request_id=active["id"], wait=0, limit=1)
+                prior = request(agent, request_id=active["id"], wait=0, limit=1)
                 active = head()
                 if active and active["state"] == "unknown":
+                    if prior.get("retryable") is False and prior.get("request_id") == active["id"]:
+                        return {"request_id": request_id, "status": "rejected", "delivery": "not_sent",
+                                "blocked_by": active["id"], **receipt_error(prior["reason"])}
                     return {"request_id": request_id, "status": "rejected", "delivery": "not_sent",
                             "reason": "session_busy_check_pending", "blocked_by": active["id"],
                             "action": "Use get_result with blocked_by as request_id and wait=120. Do not resend via UI."}
@@ -168,6 +191,10 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             marker, wire = wire_text(request_id, message, plain=bind_message is not None)
             if old:
                 cursor = json.loads(old["cursor"])
+                if (old["state"] == "failed" and isinstance(cursor, list) and len(cursor) == 4
+                        and isinstance(cursor[3], dict) and "terminal" in cursor[3]):
+                    return {"request_id": request_id, **cursor[3]["terminal"], **notification(db, request_id),
+                            **({"replayed": True} if replay else {})}
             else:
                 if settings:
                     a.validate_settings(model, effort)
@@ -213,6 +240,9 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 data = {"status": "rejected" if safe else "unknown", "reason": reason[:120]}
                 if safe:
                     data["delivery"] = "not_sent"
+                elif old and reason in ("transcript_changed", "peer_identity_mismatch", "composer_identity_mismatch",
+                                        "interleaved_turn", "session_changed"):
+                    data.update(delivery="unknown", **receipt_error(reason))
                 elif isinstance(e, LaunchIssue):
                     data.update(stage=e.stage, delivery="unknown", action="Check the original request. Do not resend.")
         data["request_id"] = request_id
@@ -241,12 +271,21 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             # Stale readers must not overwrite an amendment with an earlier
             # cursor's failure or wake a callback for the wrong version.
             saved_cursor = old["cursor"] if old else json.dumps(cursor)
-            changed = db.execute("UPDATE tickets SET state=? WHERE id=? AND cursor=? "
+            next_cursor = saved_cursor
+            if (data["status"] == "failed" and data.get("delivery") == "received"
+                    and data.get("reason") in ("turn_interrupted", "interleaved_turn")
+                    and isinstance(cursor, list) and len(cursor) == 4 and isinstance(cursor[3], dict)):
+                # Keep a verified interruption stable across subsequent turns and reboots.
+                terminal = {k: data[k] for k in ("status", "delivery", "reason", "action", "via") if k in data}
+                next_cursor = json.dumps([*cursor[:3], {**cursor[3], "terminal": terminal}])
+            changed = db.execute("UPDATE tickets SET state=?,cursor=? WHERE id=? AND cursor=? "
                                  "AND state IN ('pending','running','unknown')",
-                                 (data["status"], request_id, saved_cursor)).rowcount
+                                 (data["status"], next_cursor, request_id, saved_cursor)).rowcount
             if not changed:
                 latest = db.execute("SELECT state,cursor FROM tickets WHERE id=?", (request_id,)).fetchone()
                 if latest["state"] == "done" and (not old or old["state"] != "done"):
+                    return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
+                if latest["state"] == "failed" and latest["cursor"] != saved_cursor:
                     return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
                 if latest["cursor"] != saved_cursor or latest["state"] == "abandoned":
                     return {"request_id": request_id, "status": latest["state"]}

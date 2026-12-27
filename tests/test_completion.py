@@ -71,6 +71,29 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual([c.args[3] for c in self.send.call_args_list], ["test", None, None])
         self.assertEqual(invoke(self.target, "get_result", {"request_id":"return01"})["notification"], "delivered")
 
+    def test_sandbox_restart_only_retries_reads_and_notifies_once(self):
+        from core.errors import LaunchIssue
+        self.send_async()
+        self.send.side_effect = [LaunchIssue("sandbox", "sandbox_not_running", "offline"),
+                                 {"status": "failed", "reason": "turn_interrupted", "delivery": "received"}]
+        with patch("core.bridge.time.sleep") as sleep, patch.object(completion, "receipt", return_value="delivered") as wake:
+            completion.worker("return01")
+            completion.worker("return01")
+            sleep.assert_called_once_with(2)
+            wake.assert_called_once_with("codex", self.caller, "return01", self.target, "failed")
+        self.assertEqual(self.state(), "delivered")
+        self.assertEqual(invoke(self.target, "get_result", {"request_id": "return01"})["reason"], "turn_interrupted")
+        self.assertEqual([c.args[3] for c in self.send.call_args_list], ["test", None, None])
+
+    def test_ambiguous_read_never_retries_or_wakes(self):
+        self.send_async()
+        self.send.side_effect = ValueError("transcript_changed")
+        with patch("core.bridge.time.sleep") as sleep, patch.object(completion, "receipt") as wake:
+            completion.worker("return01")
+            sleep.assert_not_called()
+            wake.assert_not_called()
+        self.assertEqual(self.state(), "unconfirmed")
+
     def test_queue_uncertainty_never_requeues(self):
         self.send_async()
         self.send.return_value = {"status":"done", "text":"ok"}

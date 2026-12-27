@@ -12,7 +12,7 @@ from uuid import UUID
 from adapters.registry import ADAPTERS, from_ledger, resolve_caller, worker_env
 from core.paths import CODE, LEASE
 from core.store import database
-from core.bridge import request
+from core.bridge import background_read, request
 
 
 def check_origin(agent, meta, name, request_id, caller=None):
@@ -136,7 +136,7 @@ def worker(rid):
                 if first and job["task_state"] in ("done", "failed", "abandoned"):
                     data = {"status": job["task_state"]}
                 else:
-                    data = request(target, request_id=rid, wait=min(600, left), limit=1)
+                    data = background_read(target, rid, 600, job["expires"])
                 first = False
                 status = data["status"]
                 if status == "queued":

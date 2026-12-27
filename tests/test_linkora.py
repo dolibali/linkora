@@ -43,7 +43,9 @@ class TranscriptTests(unittest.TestCase):
         req = dict(op="result", sid=SID, marker=TAG, cursor=cursor, wait=0)
         with patch.object(messaging.sys, "platform", "linux"):
             self.assertEqual(messaging.watch(path, req, None)["text"], "hello")
-            for changed in [cursor[:3], [cursor[0], 9, 0, cursor[3]], [*cursor[:2], st.st_size + 1, cursor[3]]]:
+            for changed in [[st.st_dev, 9, 0, cursor[3]], [cursor[0], 9, 0, cursor[3]]]:
+                self.assertEqual(messaging.watch(path, dict(req, cursor=changed), None)["text"], "hello")
+            for changed in [cursor[:3], [cursor[0], 9, 1, cursor[3]], [*cursor[:2], st.st_size + 1, cursor[3]]]:
                 with self.assertRaisesRegex(ValueError, "transcript_changed"):
                     messaging.watch(path, dict(req, cursor=changed), None)
             with self.assertRaisesRegex(ValueError, "peer_identity_mismatch"):
@@ -52,6 +54,61 @@ class TranscriptTests(unittest.TestCase):
                 messaging.watch(path, dict(req, op="notify"), None)
         with patch.object(messaging.sys, "platform", "darwin"), self.assertRaisesRegex(ValueError, "transcript_changed"):
             messaging.watch(path, req, None)
+
+    def test_restart_requires_bound_prompt_and_proof_of_a_new_owner(self):
+        from adapters.claude.common import messaging
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "history.jsonl"
+        base = dict(entrypoint="claude-desktop", sessionId=SID)
+        def row(event):
+            return json.dumps(dict(base, uuid=str(uuid4()), **event)) + "\n"
+        prefix = "{}\n"
+        prompt = dict(self.start, timestamp="2025-01-01T00:00:00Z", turnPromptId="original")
+        summary = dict(self.start, turnPromptId="original", isCompactSummary=True, message={"content":"summary"})
+        path.write_text(prefix + row(prompt) + row(summary))
+        digest = hashlib.sha256(prompt["message"]["content"].encode()).hexdigest()
+        cursor = [path.stat().st_dev, -1, len(prefix), {"peer": digest}]
+        req = dict(op="result", sid=SID, marker=TAG, cursor=cursor, wait=0)
+        newer = dict(status="idle", startedAt=1735689700000)
+        with patch.object(messaging.sys, "platform", "linux"), patch.object(messaging, "resolve") as live, \
+                patch.object(messaging, "deliver") as send, patch.object(messaging.time, "time", return_value=1735689800):
+            for rows in [[dict(newer, status="busy")], [dict(newer, startedAt=1735689500000)], [newer, newer]]:
+                live.return_value = rows
+                self.assertEqual(messaging.watch(path, req, None)["status"], "running")
+            live.return_value = []
+            with patch.object(Path, "read_text", return_value="500.0 0.0"):
+                self.assertEqual(messaging.watch(path, req, None)["status"], "running")
+            with patch.object(Path, "read_text", return_value="20.0 0.0"):
+                self.assertEqual(messaging.watch(path, req, None)["reason"], "turn_interrupted")
+            live.return_value = [newer]
+            data = messaging.watch(path, req, None)
+            self.assertEqual((data["status"], data["delivery"], data["reason"]),
+                             ("failed", "received", "turn_interrupted"))
+            def finish_during_check(sid):
+                with path.open("a") as stream:
+                    stream.write(row(self.answer) + row(self.stop))
+                return [newer]
+            live.side_effect = finish_during_check
+            self.assertEqual(messaging.watch(path, req, None)["text"], "hello")
+            send.assert_not_called()
+
+    def test_replaced_history_never_searches_for_later_matches(self):
+        from adapters.claude.common import messaging
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "history.jsonl"
+        cursor = [0, 0, 0, {"composer": hashlib.sha256(b"body").hexdigest()}]
+        req = dict(op="result", sid=SID, marker=TAG, cursor=cursor, wait=0)
+        first = dict(type="user", turnOrigin="human", message={"content": "body"})
+        def read(*events):
+            path.write_text("".join(json.dumps({**dict(entrypoint="claude-desktop", sessionId=SID, uuid=str(uuid4())),
+                                               **row}) + "\n" for row in events))
+            return messaging.watch(path, req, None)
+        with patch.object(messaging.sys, "platform", "linux"):
+            self.assertEqual(read(first, self.answer, self.stop)["text"], "hello")
+            with self.assertRaisesRegex(ValueError, "composer_identity_mismatch"):
+                read(dict(first, message={"content": "other"}), first, self.answer, self.stop)
+            with self.assertRaisesRegex(ValueError, "session_changed"):
+                read(dict(first, sessionId=str(uuid4())), self.answer, self.stop)
+            with self.assertRaisesRegex(ValueError, "transcript_changed"):
+                read()
 
     def test_marker_and_terminal_required(self):
         self.feed(**self.answer)

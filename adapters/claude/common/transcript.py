@@ -24,6 +24,7 @@ class Reply:
         self.failure = None
         self.sid, self.marker = sid, marker
         self.started = False
+        self.prompt_at = None
         self.turn_prompt_id = None
         self.follow = list(follow)
         self.continued = False
@@ -34,6 +35,7 @@ class Reply:
 
     def _start(self, prompt):
         self.started = True
+        self.prompt_at = prompt.get("timestamp")
         self.turn_prompt_id = prompt.get("turnPromptId")
 
     def feed(self, j):

@@ -263,6 +263,27 @@ def notify(req):
     return watch(path, dict(req, cursor=checkpoint(path), wait=12), current)
 
 
+def interrupted_after_restart(reply):
+    """An idle UI alone does not prove that an unfinished turn was interrupted."""
+    from datetime import datetime
+    if not isinstance(reply.prompt_at, str) or reply.final or reply.follow:
+        return False
+    try:
+        prompt = datetime.fromisoformat(reply.prompt_at)
+        if prompt.tzinfo is None:
+            return False
+        sent = prompt.timestamp()
+        rows = resolve(reply.sid)
+        if rows:
+            started = rows[0].get("startedAt")
+            return (len(rows) == 1 and rows[0].get("status") == "idle"
+                    and type(started) is int and sent < started / 1000 <= time.time())
+        # An inactive session alone is insufficient. Its guest must have rebooted.
+        return sent < time.time() - float(Path("/proc/uptime").read_text().split()[0]) - 1
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
+
+
 def watch(path, req, target):
     # Nonblocking reads need no kernel watcher or extra descriptor.
     with (ipc().watch_file(path) if req["wait"] else nullcontext()) as changed:
@@ -277,13 +298,17 @@ def watch(path, req, target):
             if target and req["op"] != "steer":
                 deliver(target, req["text"], path, cursor[:3])
             identity = cursor[:2]
-            # A Manager guest remount can renumber st_dev. Only a read of a
-            # digest-bound turn may rebind the device at open, never a send.
+            # The guest can renumber both device and inode. Only recover at
+            # the exact saved line boundary, never search for a similar turn.
+            remounted = False
             if (sys.platform == "linux" and req.get("op") == "result" and target is None
                     and (reply.expected or reply.peer_digest)):
                 opened = os.fstat(stream.fileno())
-                require(opened.st_ino == cursor[1], "transcript_changed")
-                identity = [opened.st_dev, cursor[1]]
+                identity = [opened.st_dev, opened.st_ino]
+                remounted = identity != cursor[:2]
+                if remounted and cursor[2]:
+                    stream.seek(cursor[2] - 1)
+                    require(stream.read(1) == b"\n", "transcript_changed")
             deadline = time.monotonic() + req["wait"]
             while True:
                 state = checkpoint(path)
@@ -299,19 +324,34 @@ def watch(path, req, target):
                         raise ValueError("turn_not_active")
                     if req.get("op") == "notify" and reply.started:
                         return {"status": "delivered"}
+                    answer = reply.answer()
+                    if remounted and (answer or reply.failure):
+                        state = checkpoint(path)
+                        require(state[:2] == identity and state[2] >= stream.tell(), "transcript_changed")
                     if reply.failure:
                         action = ("A new human turn interrupted result tracking. Do not resend. New tasks can queue."
                                   if reply.failure == "interleaved_turn" else
                                   "Check the original Claude session. Do not automatically retry.")
                         return {"status": "failed", "reason": reply.failure, "delivery": "received",
                                 "action": action}
-                    if answer := reply.answer():
+                    if answer:
                         return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls,
                                 **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
                 if req["op"] == "steer":
                     require(reply.started and not reply.stopped and not reply.follow, "turn_not_ready")
                     deliver(target, req["text"], path, [*identity, stream.tell()], follow_up=True)
                     return {"status": "pending", "delivery": "unconfirmed"}
+                if remounted:
+                    require(reply.started, "transcript_changed")
+                    if not line and interrupted_after_restart(reply):
+                        # Recheck after discovery in case the session resumed meanwhile.
+                        state = checkpoint(path)
+                        require(state[:2] == identity, "transcript_changed")
+                        if state[2] != stream.tell():
+                            continue
+                        return {"status": "failed", "reason": "turn_interrupted", "delivery": "received",
+                                "action": "Interrupted after restart. Do not replay. Send new work with a fresh request_id."}
+                    remounted = False
                 left = deadline - time.monotonic()
                 if left <= 0 or not changed(left):
                     if req.get("op") == "notify":

@@ -8,6 +8,8 @@ from core.errors import LaunchIssue
 
 class ClaudeManager(DesktopAdapter):
     target = "claude_manager"
+    transient_read_errors = frozenset({"manager_not_running", "sandbox_not_running", "manager_daemon_error",
+                                       "manager_timeout", "manager_command_failed", "manager_unavailable"})
     lock_name = "cc_desktop"
     isolated_draft = True
     can_trust_worktree = True

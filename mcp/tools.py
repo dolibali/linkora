@@ -60,7 +60,7 @@ def tools(allowed):
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Only for recovery after manually sending the exact new draft."}
-    add("get_result", "Read by request_id. Prefer wait=120 over polling. Page with offset=next_offset. Verify task success.",
+    add("get_result", "Read by request_id. Prefer wait=120. Stop on retryable=false or a final status. Never resend via GUI. Page with offset=next_offset.",
         read, ("request_id",), read=True)
     return entries
 
@@ -168,5 +168,14 @@ def deliver(agent, name, opts):
             return {**data, **reply}
         return data
     if name in ("send_message", "get_result"):
-        return request(agent, **opts)
+        try:
+            result = request(agent, **opts)
+        except ValueError as exc:
+            if str(exc) != "turn_not_active" or not opts.get("follow_up_to"):
+                raise
+            result = {"request_id": opts["request_id"], "status": "rejected",
+                      "reason": "turn_not_active", "delivery": "not_sent"}
+        if result.get("reason") == "turn_not_active" and result.get("delivery") == "not_sent":
+            result["action"] = "No active turn to amend. For new work use send_message with a fresh request_id and omit follow_up_to. Do not replay the original."
+        return result
     raise ValueError("invalid_tool")

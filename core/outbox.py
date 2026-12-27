@@ -55,7 +55,7 @@ def enqueue(db, agent, sid, rid, digest, message, model, effort, steerable):
 
 
 def run_queued(agent, rid, text, model, effort, steerable):
-    from core.bridge import request
+    from core.bridge import background_read, request
     with closing(database()) as db:
         row = db.execute("SELECT * FROM tickets WHERE id=? AND agent=? AND state='queued'",
                          (rid, ledger(agent))).fetchone()
@@ -85,7 +85,7 @@ def run_queued(agent, rid, text, model, effort, steerable):
                     if not db.execute(
                             "SELECT 1 FROM notifications WHERE id=? AND state='watching' AND expires>unixepoch()",
                             (first["id"],)).fetchone():
-                        result = request(agent, request_id=first["id"], wait=min(60, left), limit=1)
+                        result = background_read(agent, first["id"], 60, deadline)
                         if result["status"] == "unknown":
                             return
                         if result["status"] in ("done", "failed", "rejected", "abandoned"):

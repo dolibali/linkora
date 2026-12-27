@@ -39,7 +39,9 @@
 - 补充消息的 `request_id` 用于去重。返回的 `follow_up_id` 对应这次补充，`request_id` 仍指向原任务。投递不明时只查原号。任务已结束、尚未开始或目标不匹配时停止，不自动转成新任务。
 - 收到 `queued` 说明独立任务已入队，请勿通过界面再次发送。若 Codex 明确返回 `steerable=false` 且 `delivery=not_sent`，可保留原目标、`sid` 和正文，用新请求号调用 `send_message`，省略 `follow_up_to` 和 `steerable`。空闲时直接发送。若升级后工具仍看不到 `follow_up_to`，请重连 MCP。
 - Claude 按完整正文摘要核对补充。原轮处理时返回 `follow_up=in_turn`。刚好跨过结束边界时，等下一轮收到同一补充再返回 `follow_up=next_turn`。其他交错消息仍会停止匹配。
-- 已确认收件后，若用户在界面发起不同轮次，原号返回 `failed`、`interleaved_turn`、`delivery=received`。这表示无法继续归属回复，任务本身可能仍在执行。后续任务仍可排队。遇到旧版遗留的 `unknown`，工具先回读一次。若仍无法确认，按 `blocked_by` 指示的原号查询，不重复发送。
+- 已确认收件后，若用户在界面发起不同轮次，原号返回 `failed`、`interleaved_turn`、`delivery=received`。这表示无法继续归属回复，任务本身可能仍在执行。后续任务仍可排队。
+- Claude Manager 沙箱重启后，即使文件编号改变，Linkora 也会在原记录位置核对会话 ID、来源和完整正文摘要。确认原任务已收件、没有完成且原进程已退出时，返回 `failed`、`turn_interrupted`、`delivery=received`。后续独立请求可继续发送，原任务不会重发。已确认的中断按原请求号保存。
+- 遇到旧请求 `unknown`，新请求先触发一次只读核验。仍无法核实时返回 `blocked_by`。若同时收到 `retryable=false`，请停止轮询，报告原请求号，不要通过界面补发。沙箱临时断开时，仍运行的队列和回调进程只对临时连接错误做最多五次退避回读，不重试发送。
 - Codex 新建任务由 Linkora 的 App Server 连接持有。续聊默认在此类会话上尝试恢复原设置，其他现有桌面会话默认走官方队列。需要保证可插话时，在**首次发送**时传 `steerable=true`。若桌面端已持有写入权，会在发送前返回 `desktop_owns_thread`。需要桌面交互审批时可指定 `steerable=false` 使用队列。只向返回 `steerable=true` 的进行中任务插话。
 - 同一会话最多等待 8 条独立任务，按入队顺序发送，其他会话可并行。等待上限 1 小时。正文只保留在临时工作进程内，重启后不会重发。上一请求投递不明时，先核对原号。仅在确认放弃时用 CLI 的 `abandon` 解除等待，已经投递的任务不会撤回。
 
@@ -170,7 +172,7 @@ ticket=$(uuidgen)
 
 - `done` 表示匹配本次请求的最终文本已返回。相同 ID、同目标、同正文只回读。换正文或目标会拒绝。
 - `pending` 或 `running` 时检查原会话是否在审批、排队或生成。Codex 独立读端在生成过程中也可能暂报 interrupted，Linkora 会继续等。长时间未更新请在原客户端核实。
-- `unknown` 代表投递或读取状态不确定。先用 `get_result` 按原请求号回读。进程异常退出后也可用 pending 找回请求 ID。没有确认原消息是否送达前不要重发。
+- `unknown` 代表投递或读取状态不确定。除 `retryable=false` 外，可用 `get_result` 按原请求号回读。进程异常退出后也可用 pending 找回请求 ID。没有确认原消息是否送达前不要重发。
 - `rejected` 表示投递前检查未通过或等待已过期。确认状态、原因后再决定是否重新发起。若 `failed`，请查看目标客户端。
 - 必须解除遗留占用时，先人工确认再执行 `./linkora abandon claude_manager "$ticket"`。仅放弃本地等待，已经入队的任务仍可能被处理。取消 MCP 调用同样不会撤销远端消息。
 

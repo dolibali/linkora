@@ -65,6 +65,47 @@ class OutboxTests(unittest.TestCase):
         self.assertFalse(store.pending("claude_manager"))
         self.exchange.assert_not_called()
 
+    def test_recovered_interruption_releases_only_the_new_request(self):
+        self.send("parent1")
+        self.db.execute("UPDATE tickets SET state='unknown'")
+        self.exchange.side_effect = [{"status": "failed", "reason": "turn_interrupted", "delivery": "received"},
+                                     {"status": "pending"}, {"status": "done", "text": "new result"}]
+        self.assertEqual(self.send("newtask")["status"], "pending")
+        self.assertEqual(self.send("parent1")["reason"], "turn_interrupted")
+        self.assertEqual(self.send("newtask")["text"], "new result")
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, "body-newtask", None])
+        self.assertFalse(store.pending("claude_manager"))
+        self.launch.assert_not_called()
+        amendment = invoke("claude_manager", "send_message",
+                           dict(sid=self.sid, message="extra", follow_up_to="parent1", request_id="amend01"))
+        self.assertEqual(amendment["delivery"], "not_sent")
+        self.assertIn("omit follow_up_to", amendment["action"])
+
+    def test_queue_survives_guest_restart_without_resending_predecessor(self):
+        self.send("parent1")
+        self.assertEqual(self.send("queued1")["status"], "queued")
+        self.exchange.side_effect = [RuntimeError("manager_command_failed"),
+                                     {"status": "failed", "reason": "turn_interrupted", "delivery": "received"},
+                                     {"status": "pending"}]
+        with patch("core.bridge.time.sleep") as sleep:
+            self.drain("queued1")
+            self.drain("queued1")
+            sleep.assert_called_once_with(2)
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, None, "body-queued1"])
+        self.assertEqual([r["request_id"] for r in store.pending("claude_manager")], ["queued1"])
+
+    def test_unverified_transcript_stops_instead_of_recommending_another_poll(self):
+        self.send("parent1")
+        self.exchange.side_effect = ValueError("transcript_changed")
+        result = bridge.request("claude_manager", request_id="parent1", wait=0)
+        self.assertFalse(result["retryable"])
+        blocked = self.send("newtask")
+        self.assertEqual((blocked["delivery"], blocked["blocked_by"]), ("not_sent", "parent1"))
+        self.assertFalse(blocked["retryable"])
+        self.assertNotIn("get_result", blocked["action"])
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, None])
+        self.launch.assert_not_called()
+
     def test_only_one_read_can_unblock_a_legacy_unknown(self):
         self.send("task001")
         self.db.execute("UPDATE tickets SET state='unknown'")
