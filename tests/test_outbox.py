@@ -274,6 +274,88 @@ class OutboxTests(unittest.TestCase):
         steer.assert_not_called()
         self.assertEqual([r["request_id"] for r in store.pending("claude_manager")], ["newtask"])
 
+    def test_head_recovers_failed_parent_without_replaying_task_or_old_notice(self):
+        completion.watch("codex:" + str(uuid4()), self.send("parent1"), inline=True)
+        self.db.execute("UPDATE tickets SET state='failed'")
+        self.db.execute("UPDATE notifications SET state='queued'")
+        self.prepare.side_effect = ValueError("busy")
+        self.send("skipped")
+        self.db.execute("UPDATE tickets SET state='rejected' WHERE id='skipped'")
+        self.send("queued1")
+        self.send("queued2")
+        self.prepare.side_effect = None
+        def exchange(sid, marker, cursor, text, wait):
+            if text:
+                return {"status":"done", "text":"next"}
+            if not wait:
+                return {"status":"running"}
+            self.assertEqual(self.db.execute("SELECT state FROM tickets WHERE id='parent1'").fetchone()[0], "running")
+            return {"status":"done", "text":"recovered"}
+        self.exchange.side_effect = exchange
+        with patch.object(completion, "receipt") as wake:
+            self.drain("queued1")
+            self.drain("queued2")
+            self.drain("queued1")
+            completion.worker("parent1")
+            wake.assert_not_called()
+        self.assertEqual([(c.args[3], c.args[4]) for c in self.exchange.call_args_list],
+                         [("body-parent1",0), (None,0), (None,60), ("body-queued1",0), ("body-queued2",0)])
+        self.assertEqual(self.db.execute("SELECT state FROM tickets WHERE id='parent1'").fetchone()[0], "done")
+        self.assertEqual(self.db.execute("SELECT state FROM notifications").fetchone()[0], "queued")
+
+    def test_queue_rearms_unsent_watch_and_accepts_amendment_during_recovery(self):
+        origin = str(uuid4())
+        completion.watch("codex:" + origin, self.send("parent1"), inline=True)
+        self.send("queued1")
+        self.db.execute("UPDATE tickets SET state='failed' WHERE id='parent1'")
+        self.db.execute("UPDATE notifications SET state='failed'")
+        self.launch.reset_mock()
+        self.exchange.side_effect = [{"status":"running"}, {"status":"done", "text":"amended"},
+                                     {"status":"pending"}]
+        def finish(_):
+            self.launch.assert_called_once_with("parent1")
+            self.assertEqual(self.send("amend01", follow_up_to="parent1")["request_id"], "parent1")
+            completion.worker("parent1")
+        with patch("core.outbox.time.sleep", side_effect=finish), \
+                patch.object(ClaudeManager, "steer", return_value={"status":"pending"}) as steer, \
+                patch.object(completion, "receipt", return_value="delivered") as wake:
+            self.drain("queued1")
+            completion.worker("parent1")
+            steer.assert_called_once()
+            wake.assert_called_once_with("codex", origin, "parent1", "claude_manager", "done")
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, None, "body-queued1"])
+
+    def test_queue_checks_real_failure_only_once_across_busy_retries(self):
+        self.send("parent1")
+        self.send("queued1")
+        self.db.execute("UPDATE tickets SET state='failed' WHERE id='parent1'")
+        self.prepare.side_effect = [ValueError("busy"), ValueError("busy"), [1,2,3]]
+        self.exchange.side_effect = [{"status":"failed", "reason":"claude_usage_limit"}, {"status":"pending"}]
+        with patch("core.outbox.time.sleep"):
+            self.drain("queued1")
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, "body-queued1"])
+
+    def test_queue_skips_unverifiable_and_superseded_failures(self):
+        self.send("parent1")
+        self.send("queued1")
+        self.db.execute("UPDATE tickets SET state='failed' WHERE id='parent1'")
+        row = self.db.execute("SELECT rowid,* FROM tickets WHERE id='queued1'").fetchone()
+        cursor = self.db.execute("SELECT cursor FROM tickets WHERE id='parent1'").fetchone()[0]
+        def prior():
+            return outbox.failed_predecessor(self.db, "claude_manager", row)
+        self.assertEqual(prior(), "parent1")
+        for invalid in (None, "bad", "[1,2,3]", '[1,2,3,{"peer":"x","terminal":{}}]'):
+            self.db.execute("UPDATE tickets SET cursor=? WHERE id='parent1'", (invalid,))
+            self.assertIsNone(prior())
+        self.db.execute("UPDATE tickets SET cursor=? WHERE id='parent1'", (cursor,))
+        self.db.execute("UPDATE tickets SET state='done' WHERE id='queued1'")
+        self.prepare.side_effect = ValueError("busy")
+        self.send("queued2")
+        row = self.db.execute("SELECT rowid,* FROM tickets WHERE id='queued2'").fetchone()
+        self.assertIsNone(prior())
+        self.db.execute("UPDATE tickets SET state='abandoned',cursor=? WHERE id='queued1'", (cursor,))
+        self.assertIsNone(prior())
+
     def test_queue_keeps_its_slot_if_recovery_wins_during_idle_wait(self):
         self.send("parent1")
         self.assertEqual(self.send("queued1")["status"], "queued")
@@ -287,8 +369,10 @@ class OutboxTests(unittest.TestCase):
         self.prepare.side_effect = prepare
         with patch("core.outbox.time.sleep"):
             self.drain("queued1")
-        self.assertEqual([c.args[3] for c in self.exchange.call_args_list],
-                         ["body-parent1", None, None, "body-queued1"])
+        # First the automatic lookup sees no progress. A concurrent read
+        # recovers the parent during prepare, before the worker can reserve.
+        self.assertEqual([(c.args[3], c.args[4]) for c in self.exchange.call_args_list],
+                         [("body-parent1",0), (None,0), (None,0), (None,60), ("body-queued1",0)])
 
     def test_queue_retries_discovery_only_before_submission(self):
         from core.errors import LaunchIssue

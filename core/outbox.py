@@ -55,16 +55,37 @@ def enqueue(db, agent, sid, rid, digest, message, model, effort, steerable):
     return {"request_id": rid, "status": "queued", "delivery": "waiting"}
 
 
+def failed_predecessor(db, agent, row):
+    can_recover = getattr(ADAPTERS[agent], "can_recover", None)
+    if not can_recover:
+        return None
+    # Rejected sends and amendments are not turns. Never search past a
+    # completed or abandoned turn to find an older failure.
+    prior = db.execute(
+        "SELECT id,cursor FROM tickets WHERE state='failed' AND rowid=("
+        "SELECT max(rowid) FROM tickets WHERE agent=? AND sid=? AND rowid<? "
+        "AND state IN ('done','failed','abandoned') AND (state!='abandoned' OR cursor IS NOT NULL))",
+        (row["agent"], row["sid"], row["rowid"])).fetchone()
+    if not prior or not prior["cursor"]:
+        return None
+    try:
+        cursor = json.loads(prior["cursor"])
+    except (ValueError, TypeError):
+        return None
+    return prior["id"] if can_recover(cursor) else None
+
+
 def run_queued(agent, rid, text, model, effort, steerable):
     from core.bridge import READ_BACKOFF, background_read, request
     with closing(database()) as db:
-        row = db.execute("SELECT * FROM tickets WHERE id=? AND agent=? AND state='queued'",
+        row = db.execute("SELECT rowid,agent,sid,created FROM tickets WHERE id=? AND agent=? AND state='queued'",
                          (rid, ledger(agent))).fetchone()
         if not row:
             return
         sid, deadline = row["sid"], row["created"] + TTL
         delay = .2
         retries = iter(READ_BACKOFF)
+        checked_prior = False
         try:
             while (left := deadline - int(time.time())) > 0:
                 active = db.execute(
@@ -75,6 +96,14 @@ def run_queued(agent, rid, text, model, effort, steerable):
                     return
                 first = active[0]
                 if first["id"] == rid:
+                    if not checked_prior:
+                        checked_prior = True
+                        prior = failed_predecessor(db, agent, row)
+                        if prior:
+                            # Reconcile once without resending, then recheck FIFO
+                            # and let the existing watcher or head waiter take over.
+                            background_read(agent, prior, 0, deadline)
+                            continue
                     try:
                         request(agent, sid=sid, request_id=rid, message=text, wait=0, model=model,
                                 effort=effort, steerable=steerable, _dequeue=True)
@@ -100,6 +129,7 @@ def run_queued(agent, rid, text, model, effort, steerable):
                         if result["status"] == "unknown":
                             return
                         if result["status"] in ("done", "failed", "rejected", "abandoned"):
+                            checked_prior = True
                             continue
                 time.sleep(min(left, delay))
                 delay = min(2, delay * 1.6)
