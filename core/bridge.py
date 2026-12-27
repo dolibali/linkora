@@ -15,7 +15,7 @@ from core.errors import LaunchIssue
 
 def receipt_error(reason):
     return {"reason": reason, "retryable": False,
-            "action": "Cannot verify the original turn. Stop polling. Do not resend or use the UI. Report the request ID."}
+            "action": "Cannot verify the original turn. Stop polling. Delivery is uncertain. Report the request ID."}
 
 
 def background_read(agent, rid, wait, deadline):
@@ -180,7 +180,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                                 "blocked_by": active["id"], **receipt_error(prior["reason"])}
                     return {"request_id": request_id, "status": "rejected", "delivery": "not_sent",
                             "reason": "session_busy_check_pending", "blocked_by": active["id"],
-                            "action": "Use get_result with blocked_by as request_id and wait=120. Do not resend via UI."}
+                            "action": "Use get_result with blocked_by as request_id and wait=120. The earlier request may still be active."}
             if active:
                 if not can_queue:
                     raise ValueError("session_busy_check_pending")

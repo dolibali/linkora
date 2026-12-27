@@ -45,7 +45,7 @@ def tools(allowed):
     opts = {"query": STR}
     if any(a.can_wake for a in adapters):
         opts["wake"] = BOOL
-    add("list_sessions", "Find sessions by title or UUID. For task progress use get_result, not this list or the GUI.", opts)
+    add("list_sessions", "Find sessions by title or UUID. Use get_result for task progress.", opts)
     send = {**SEND, "notify": {**BOOL, "description":
             "Prefer true for long tasks. Wait for one completion notice without polling. Defaults wait to 0."}}
     owner = {"steerable": {**BOOL, "description":
@@ -60,7 +60,7 @@ def tools(allowed):
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Only for recovery after manually sending the exact new draft."}
-    add("get_result", "Read by request_id. Prefer wait=120. Stop on retryable=false or a final status. Never resend via GUI. Page with offset=next_offset.",
+    add("get_result", "Read by request_id. Prefer wait=120. Stop on retryable=false or a final status. Page with offset=next_offset.",
         read, ("request_id",), read=True)
     return entries
 
@@ -146,7 +146,7 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
         elif status == "queued" or opts.get("wait", 0) < 30:
             result.setdefault("action", "Use get_result with this request_id and wait=120.")
         if status == "queued":
-            result["action"] = "Queued separately. Do not repeat via UI. " + result["action"]
+            result["action"] = "Queued separately. Do not repeat the request. " + result["action"]
     return result
 
 

@@ -57,7 +57,7 @@ For short tasks, set `wait` in seconds. For a longer task, pass `notify=true` an
 
 **If delivery is uncertain, keep the original request ID.** Read the result instead of submitting the task again. A `done` result means a final reply arrived. Check the reply and any claimed changes separately.
 
-A `queued` receipt means the task is already waiting. Do not send it again through the UI. If steering is unsupported and `delivery=not_sent`, call `send_message` with the same target, session and message, a new request ID and no `follow_up_to` or `steerable`. Reconnect the MCP client after updating if those fields are missing.
+A `queued` receipt means the task is already waiting. Sending it again may duplicate the task. If steering is unsupported and `delivery=not_sent`, call `send_message` with the same target, session and message, a new request ID and no `follow_up_to` or `steerable`. Reconnect the MCP client after updating if those fields are missing.
 
 ## Before enabling desktop access
 
