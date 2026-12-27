@@ -17,7 +17,8 @@ def call(allowed, caller, params):
         agent = route(allowed, name, args)
         meta = params.get("_meta")
         origin = meta if isinstance(meta, dict) else {}
-        data = dispatch(allowed, agent, name, args, origin=origin, caller=caller)
+        data = dispatch(allowed, agent, name, args, origin=origin, caller=caller,
+                        generated_id=params.get("generated_id"))
         error = data.get("status") in ("failed", "no_text", "unknown", "rejected", "abandoned")
     except LaunchIssue as e:
         data, error = e.result(), True
@@ -54,7 +55,10 @@ def work(allowed, caller):
         except Exception:
             response = json.dumps([token, {"error": "result_unconfirmed"}, True])
         with lock:
-            print(response, flush=True)
+            try:
+                print(response, flush=True)
+            except BrokenPipeError:
+                pass  # The hub exited. Let other in-flight calls drain normally.
 
     running = []
     for line in sys.stdin:

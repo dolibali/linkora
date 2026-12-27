@@ -38,9 +38,11 @@ If both Claude variants are installed, run `./linkora setup claude_manager` or `
 
 From 0.9.0 onward, run `git pull --ff-only` in the registered checkout. The next tool listing or call checks the local revision. New calls use the validated update while active calls, queued messages and callbacks finish on their original code. Linkora never fetches updates itself.
 
-Starting with 0.10.0, new connections from the same installation and account configuration automatically share a local service. Existing stdio registrations still work. Each client keeps a small waiting process. The shared execution worker stops after 60 idle seconds, and the service exits a few seconds after the last disconnect. Queued jobs and callbacks can finish independently.
+**Automatic reconnection in 0.11.0.** Each new connection keeps a small local relay between the client and the shared service. If the service exits, the relay reconnects on demand without restarting either app. The worker exits after 60 idle seconds and the service exits a few seconds after the last client disconnects. No heartbeat or configuration change is needed.
 
-Existing connections keep their launcher until the next reconnect. Let them reconnect naturally, or reconnect Linkora after active calls finish to pick up a new launcher, registration, interpreter or cached tool list.
+A lost response can leave delivery uncertain. Linkora can recover interrupted result reads, but never automatically resends a task, an amendment or a session creation. Check the original `request_id` with `get_result`. Existing queue jobs and callback workers run independently.
+
+Older connections pick up the relay on their next normal MCP reconnect. If the relay itself exits or the client closes its pipes, reconnect Linkora in that client. The shared mode uses the system `/usr/bin/perl` on macOS. If unavailable at startup, Linkora runs in single-connection mode.
 
 ## Six tools
 

@@ -83,7 +83,7 @@ def invoke(allowed, name, args):
     return dispatch(allowed, route(allowed, name, args), name, args)
 
 
-def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
+def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_id=None):
     schema = next((t["inputSchema"] for t in tools(allowed) if t["name"] == name), None)
     if not schema or args.keys() - schema["properties"].keys():
         raise ValueError("invalid_tool_or_arguments")
@@ -133,6 +133,10 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
         from core.completion import check_origin, start_detached, watch
         origin = check_origin(agent, origin, name, opts.get("request_id"), caller)
         opts.setdefault("wait", 0)
+    # Claude matches the original tool arguments before we supply a missing ID.
+    if generated_id and name == "send_message":
+        opts.setdefault("request_id", generated_id)
+    if notify:
         if name == "create_session" and getattr(ADAPTERS[agent], "owns_first_turn", False):
             result = start_detached(agent, origin, opts)
         else:

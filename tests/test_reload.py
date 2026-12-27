@@ -5,6 +5,7 @@ from contextlib import closing
 import os
 from pathlib import Path
 import select
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -70,6 +71,10 @@ from core.fixture import pause, __version__
 ClaudeManager.label = __version__
 ClaudeManager.list_models = lambda self: dict(revision=pause('waiting'))
 """)
+        self.append("mcp/hub.py", """
+if sys.argv[1:2] == ["_hub"]:
+    (ROOT / "hub.pid").write_text(str(os.getpid()))
+""")
         self.buffer = b""
         self.p = self.enterContext(subprocess.Popen(
             [sys.executable, "-IB", "linkora", "serve", "claude", "codex"], cwd=self.root,
@@ -77,6 +82,13 @@ ClaudeManager.list_models = lambda self: dict(revision=pause('waiting'))
         self.addCleanup(self.release)
         self.send(0, "initialize")
         self.assertTrue(self.receive()["result"]["capabilities"]["tools"]["listChanged"])
+
+    def disconnect(self):
+        # The PID file is written only by the hub from this test's temporary copy.
+        pidfile = self.root / "hub.pid"
+        pid = int(pidfile.read_text())
+        pidfile.unlink()
+        os.kill(pid, signal.SIGKILL)
 
     def release(self):
         (self.root / "release").touch()
@@ -92,9 +104,9 @@ ClaudeManager.list_models = lambda self: dict(revision=pause('waiting'))
         tmp.write_text(self.marker_text + f'\n__version__ = "fixture-{n}"\n')
         tmp.replace(self.marker)
 
-    def send(self, i, method="tools/call", name="list_agents", **params):
+    def send(self, i, method="tools/call", name="list_agents", meta=None, **params):
         if method == "tools/call":
-            params = dict(name=name, arguments=params)
+            params = dict(name=name, arguments=params, _meta=meta)
         self.p.stdin.write((json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params))+"\n").encode())
         self.p.stdin.flush()
 
@@ -319,3 +331,237 @@ Codex.__enter__ = lambda self: self
         self.assertTrue(self.result(4)["replayed"])
         self.assertEqual((self.root/"sent").read_text(),"fixture-1\n")
         self.assertEqual((self.root/"notice").read_text(),"fixture-1\n")
+
+    def test_reconnect_independent_clients_and_partial_frames(self):
+        with subprocess.Popen([sys.executable, "-IB", "linkora", "serve", "codex"], cwd=self.root,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
+            rpc = dict(jsonrpc="2.0", id="same", method="tools/call", params=dict(name="list_agents"))
+
+            def check_peer():
+                self.assertTrue(select.select([peer.stdout], [], [], 6)[0])
+                row = json.loads(peer.stdout.readline())
+                self.assertEqual(row["id"], "same")
+                data = json.loads(row["result"]["content"][0]["text"])
+                self.assertEqual([a["target"] for a in data["agents"]], ["codex"])
+
+            wire = (json.dumps(rpc) + "\n").encode()
+            peer.stdin.write(wire)
+            peer.stdin.flush()
+            check_peer()
+            for i in range(3):
+                peer.stdin.write(wire[:30])
+                peer.stdin.flush()
+                self.disconnect()
+                self.send("same")
+                peer.stdin.write(wire[30:])
+                peer.stdin.flush()
+                check_peer()
+                self.assertEqual(len(self.result("same")["agents"]), 2)
+                self.assertIsNone(self.p.poll())
+                self.assertIsNone(peer.poll())
+            peer.stdin.close()
+
+    def install_peers(self):
+        self.append("core/fixture.py", """
+def record(event):
+    with (ROOT / "events").open("a") as stream:
+        print(event, file=stream)
+
+def exchange(self, sid, marker, cursor, text, wait):
+    if text:
+        record('send')
+        if 'pause-send' in text:
+            pause('sending')
+        return {'status':'pending'}
+    pause('reading')
+    return {'status':'done','text':'好' * 15000}
+
+def steer(sid, parent, cursor, message):
+    record('steer')
+    if message == 'pause-steer':
+        pause('steering')
+    return {'delivery':'accepted', 'status':'accepted'}
+
+def notify(self, sid, notice):
+    record('notice ' + notice.split()[-1])
+    return 'delivered'
+
+def origin(meta, name, request_id):
+    assert request_id is None or request_id.startswith('second')
+    return next(iter(meta.values()))
+
+def stub(cls):
+    cls.__enter__ = lambda self: self
+    cls.notification_origin = staticmethod(origin)
+    cls.notification_ready = lambda *args: True
+    cls.notify = notify
+    cls.prepare = lambda *args, **opts: [1,2,3]
+    cls.steer = staticmethod(steer)
+    cls.exchange = exchange
+""")
+        for module, cls in (("claude/sandboxes/manager", "ClaudeManager"), ("codex/desktop", "Codex")):
+            self.append("adapters/" + module + "/__init__.py", "from core.fixture import stub\nstub(" + cls + ")")
+        self.install(2)
+
+    def test_interrupted_send_and_read(self):
+        self.install_peers()
+        for target in ("codex", "claude_manager"):
+            with self.subTest(target=target):
+                for marker in ("sending", "reading", "release"):
+                    (self.root / marker).unlink(missing_ok=True)
+                self.send(1, name="send_message", target=target, sid=str(uuid4()), message="pause-send")
+                self.wait_for((self.root / "sending").exists)
+                self.disconnect()
+                data = self.result(1)
+                self.assertEqual(data["delivery"], "unknown")
+                rid = data["request_id"]
+                self.assertEqual(self.state(rid), "pending")
+                self.send(2, name="get_result", target=target, request_id=rid, limit=16000)
+                self.wait_for((self.root / "reading").exists)
+                self.disconnect()
+                (self.root / "release").touch()
+                self.assertEqual(self.result(2)["text"], "好" * 15000)
+                self.assertEqual(self.state(rid), "done")
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["send"] * 2)
+
+    def test_queue_steer_and_callback_survive_disconnect_both_ways(self):
+        self.install_peers()
+        for index, target in enumerate(("claude_manager", "codex")):
+            with self.subTest(target=target):
+                for marker in ("steering", "reading", "release"):
+                    (self.root / marker).unlink(missing_ok=True)
+                origin = "threadId" if target == "claude_manager" else "claudecode/sessionId"
+                where = dict(target=target, sid=str(uuid4()))
+                opts = dict(**where, meta={origin: str(uuid4())}, notify=True)
+                self.send(1, name="send_message", message="first", **opts)
+                receipt = self.result(1)
+                self.assertEqual(receipt["notification"], "watching")
+                parent = receipt["request_id"]
+                self.wait_for((self.root / "reading").exists)
+                second = f"second{index}"
+                self.send(2, name="send_message", request_id=second, message="queued", **opts)
+                self.assertEqual(self.result(2)["status"], "queued")
+                amend = dict(**where, request_id=f"amend{index}", follow_up_to=parent, message="pause-steer")
+                self.send(3, name="send_message", **amend)
+                self.wait_for((self.root / "steering").exists)
+                self.disconnect()
+                self.assertEqual(self.result(3)["delivery"], "unknown")
+                (self.root / "release").touch()
+                self.wait_for(lambda: self.state(amend["request_id"]) == "follow_up")
+                self.send(4, name="send_message", **amend)
+                self.assertTrue(self.result(4)["replayed"])
+                def delivered():
+                    with closing(sqlite3.connect(self.root / ".state/requests.db")) as db:
+                        return db.execute("SELECT count(*) FROM notifications WHERE state='delivered' "
+                                          "AND id IN (?,?)", (parent, second)).fetchone()[0] == 2
+                self.wait_for(delivered)
+                self.disconnect()
+                self.send(5, name="get_result", target=target, request_id=parent, limit=1)
+                self.assertEqual(self.result(5)["text"], "好")
+                events = (self.root / "events").read_text().splitlines()
+                for rid in (parent, second):
+                    self.assertEqual(self.state(rid), "done")
+                    self.assertEqual(events.count("notice " + rid + "。"), 1)
+                self.assertEqual(events.count("send"), (index + 1) * 2)
+                self.assertEqual(events.count("steer"), index + 1)
+
+    def test_missing_installation_does_not_close_stdio(self):
+        cli = self.root / "linkora"
+        offline = cli.rename(self.root / "offline")
+        self.disconnect()
+        args = dict(target="codex", request_id="lost-001")
+        self.send("request", name="get_result", **args)
+        failed = self.receive()
+        self.assertEqual(failed["id"], "request")
+        self.assertEqual(failed["error"]["data"], {"request_id": "lost-001"})
+        offline.rename(cli)
+        self.send(2)
+        self.assertEqual(len(self.result(2)["agents"]), 2)
+
+    def test_lost_new_session_receipt_no_second_creation(self):
+        self.install_peers()
+        for module, cls in (("claude/sandboxes/manager", "ClaudeManager"), ("codex/desktop", "Codex")):
+            self.append("adapters/" + module + "/__init__.py", f"""
+from core.fixture import record, pause
+from uuid import uuid4
+def start(self, ticket, *args):
+    finish = ticket.arm(sid=str(uuid4()))
+    record('create')
+    pause('creating-{cls}')
+    finish('turn', 'done')
+    return dict(status='done')
+{cls}.start = start
+""")
+        self.install(3)
+        for i, (target, cls) in enumerate((("claude_manager", "ClaudeManager"), ("codex", "Codex"))):
+            (self.root / "release").unlink(missing_ok=True)
+            rid = f"create0{i}"
+            args = dict(target=target, request_id=rid, message="one", cwd=str(self.root))
+            self.send(1, name="create_session", **args)
+            self.wait_for((self.root / f"creating-{cls}").exists)
+            self.disconnect()
+            lost = self.result(1)
+            self.assertEqual((lost["request_id"], lost["delivery"]), (rid, "unknown"))
+            (self.root / "release").touch()
+            self.wait_for(lambda: self.state(rid) == "done")
+            self.send(2, name="create_session", **args)
+            self.assertTrue(self.result(2)["replayed"])
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["create", "create"])
+
+    def test_cancelled_before_restart_does_not_reappear(self):
+        self.send(1, name="list_models", target="claude_manager")
+        self.wait_for((self.root / "waiting").exists)
+        self.send(None, "notifications/cancelled", requestId=1)
+        self.send(2, "ping")
+        self.assertEqual(self.receive()["id"], 2)
+        self.disconnect()
+        self.send(1)
+        self.assertEqual(len(self.result(1)["agents"]), 2)
+        (self.root / "release").touch()
+        self.send(3, "ping")
+        self.assertEqual(self.receive()["id"], 3)
+
+    def test_worker_crash_retries_only_the_query(self):
+        self.append("adapters/claude/sandboxes/manager/__init__.py", """
+from core.fixture import ROOT, os
+def read(self, **kwargs):
+    marker = ROOT / "queried"
+    if not marker.exists():
+        marker.touch()
+        os._exit(10)
+    return [dict(id='fixture',name='found')]
+ClaudeManager.sessions = read
+""")
+        self.install(2)
+        self.send(1, name="list_sessions", target="claude_manager")
+        result = self.result(1)
+        self.assertEqual(result.get("sessions"), [{"id": "fixture", "name": "found"}], result)
+
+    def test_disconnect_during_callback_dispatch(self):
+        self.install_peers()
+        self.append("adapters/codex/desktop/__init__.py", """
+from core.fixture import pause, record
+def notify(self, sid, notice):
+    record('notice')
+    pause('notifying')
+    return 'delivered'
+Codex.notify = notify
+""")
+        self.append("adapters/claude/sandboxes/manager/__init__.py", """
+ClaudeManager.exchange = lambda self, sid, marker, cursor, text, wait: (
+    dict(status='pending') if text else dict(status='done', text='response'))
+""")
+        self.install(3)
+        self.send(1, name="send_message", target="claude_manager", sid=str(uuid4()), message="one",
+                  meta=dict(threadId=str(uuid4())), notify=True)
+        rid = self.result(1)["request_id"]
+        self.wait_for((self.root / "notifying").exists)
+        self.disconnect()
+        self.send(2, name="get_result", target="claude_manager", request_id=rid)
+        self.assertEqual(self.result(2)["notification"], "sending")
+        (self.root / "release").touch()
+        def delivered():
+            with closing(sqlite3.connect(self.root / ".state/requests.db")) as db:
+                return db.execute("SELECT state FROM notifications WHERE id=?", (rid,)).fetchone()[0] == "delivered"
+        self.wait_for(delivered)
+        self.assertEqual((self.root / "events").read_text(), "notice\n")

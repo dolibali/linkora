@@ -18,6 +18,11 @@ def main():
         pin(int(sys.argv[2]))
         del sys.argv[1:3]
 
+    if sys.argv[1:] == ["_ensure"]:
+        from mcp.hub import connect
+        connect().close()
+        return
+
     if sys.argv[1:2] == ["_hub"]:
         from mcp.hub import run
         return run(int(sys.argv[2]))

@@ -26,7 +26,7 @@ def endpoint():
     home = Path.home()
     identity = [str(ROOT), sys.executable, str(home), os.getenv("CODEX_HOME") or str(home / ".codex"), overrides]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
-    return str(directory / ("v1-" + digest))
+    return str(directory / ("v2-" + digest))
 
 
 def connect():
@@ -57,51 +57,43 @@ def connect():
 
 
 def serve(allowed, caller):
-    # Give the service the actual streams. The client's child only waits for EOF
-    # on its private control socket; it never copies, parses or stores MCP traffic.
-    if hasattr(socket, "send_fds") and os.access("/bin/cat", os.X_OK):
+    # Keep stdin/stdout in the client process, including during a hub restart.
+    relay = ROOT / "mcp" / "relay.pl"
+    if relay.is_file() and os.access("/usr/bin/perl", os.X_OK):
         try:
-            conn = connect()
-        except OSError:
-            pass  # No descriptors or requests handed off yet.
-        else:
-            with conn:
-                payload = json.dumps([allowed, caller]).encode() + b"\n"
-                if socket.send_fds(conn, [payload], [0, 1]) != len(payload):
-                    raise ConnectionError("incomplete_handoff")
+            with connect() as conn:
                 conn.setblocking(True)
-                os.dup2(conn.fileno(), 0)
-                os.execv("/bin/cat", ["linkora-stdio"])
+                conn.set_inheritable(True)
+                hello = json.dumps([allowed, caller, os.urandom(8).hex()])
+                argv = ["linkora-stdio", "-w", str(relay), str(conn.fileno()), str(int(conn.family)),
+                        str(int(conn.type)), hello, sys.executable, "-IB", str(ROOT / "linkora"), "_ensure"]
+                os.execve("/usr/bin/perl", argv, {k: v for k, v in os.environ.items() if not k.startswith("PERL")})
+        except OSError:
+            pass  # No client input consumed yet.
     from mcp.server import Engine, session
     session(Engine(), allowed, caller, sys.stdin, sys.stdout)
 
 
 def attach(conn, engine, done):
     from mcp.server import session
-    with conn:
-        fds = []
-        try:
+    try:
+        with conn, conn.makefile("r", encoding="utf-8", newline="\n") as source, \
+                conn.makefile("w", encoding="utf-8") as sink:
             conn.settimeout(6)
             conn.sendall(b"+")
-            data, fds, _, _ = socket.recv_fds(conn, 4096, 2)
-            if len(fds) != 2:
+            hello = source.readline(4096)
+            if not hello:
                 return
-            while not data.endswith(b"\n") and len(data) < 4096:
-                more = conn.recv(4096)
-                if not more:
-                    return
-                data += more
-            targets, caller = json.loads(data)
+            targets, caller, key = json.loads(hello)
             allowed = destinations(targets)
             if caller is not None:
                 caller, = destinations([caller])
-            with os.fdopen(fds.pop(0), encoding="utf-8") as source, \
-                    os.fdopen(fds.pop(), "w", encoding="utf-8") as sink:
-                session(engine, allowed, caller, source, sink)
-        finally:
-            for fd in fds:
-                os.close(fd)
-            done.send(b".")
+            conn.setblocking(True)
+            session(engine, allowed, caller, source, sink, key)
+    except (OSError, ValueError, TypeError):
+        pass  # A broken connection must not tear down other clients.
+    finally:
+        done.send(b".")
 
 
 def run(fd):

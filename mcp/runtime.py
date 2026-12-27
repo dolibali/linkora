@@ -34,7 +34,7 @@ def sources():
     files = {"linkora": (ROOT / "linkora").read_bytes()}
     for folder in ("adapters", "core", "mcp", "platforms"):
         for path in sorted((ROOT / folder).rglob("*")):
-            if path.suffix in (".py", ".js", ".swift") and not path.is_symlink() and path.is_file():
+            if path.suffix in (".py", ".js", ".swift", ".pl") and not path.is_symlink() and path.is_file():
                 files[str(path.relative_to(ROOT))] = path.read_bytes()
     return files
 
