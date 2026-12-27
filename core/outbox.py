@@ -6,7 +6,8 @@ import sqlite3
 import time
 
 from adapters.registry import ADAPTERS, ledger
-from core.store import database, QUEUE_TTL as TTL
+from core.errors import LaunchIssue
+from core.store import database, notification, QUEUE_TTL as TTL
 
 
 def expire(db, key, sid):
@@ -55,7 +56,7 @@ def enqueue(db, agent, sid, rid, digest, message, model, effort, steerable):
 
 
 def run_queued(agent, rid, text, model, effort, steerable):
-    from core.bridge import background_read, request
+    from core.bridge import READ_BACKOFF, background_read, request
     with closing(database()) as db:
         row = db.execute("SELECT * FROM tickets WHERE id=? AND agent=? AND state='queued'",
                          (rid, ledger(agent))).fetchone()
@@ -63,6 +64,7 @@ def run_queued(agent, rid, text, model, effort, steerable):
             return
         sid, deadline = row["sid"], row["created"] + TTL
         delay = .2
+        retries = iter(READ_BACKOFF)
         try:
             while (left := deadline - int(time.time())) > 0:
                 active = db.execute(
@@ -77,6 +79,15 @@ def run_queued(agent, rid, text, model, effort, steerable):
                         request(agent, sid=sid, request_id=rid, message=text, wait=0, model=model,
                                 effort=effort, steerable=steerable, _dequeue=True)
                         return
+                    except LaunchIssue as exc:
+                        # Only retry pre-delivery discovery while the ticket is still queued.
+                        if str(exc) not in getattr(ADAPTERS[agent], "transient_read_errors", ()):
+                            raise
+                        backoff = next(retries, None)
+                        if backoff is None or time.time() + backoff >= deadline:
+                            return
+                        time.sleep(backoff)
+                        continue
                     except ValueError as exc:
                         if str(exc) != "busy":
                             raise
@@ -109,6 +120,18 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
         if old["digest"] != binding or old["agent"] != key or old["sid"] != sid:
             raise ValueError("request_conflict")
         return {**json.loads(old["cursor"]), "replayed": True}
+    adapter = ADAPTERS[agent]
+    if (original["state"] in ("failed", "unknown") and original["cursor"]
+            and hasattr(adapter, "can_recover") and adapter.can_recover(json.loads(original["cursor"]))):
+        # A direct amendment gets the same read-only reconciliation as get_result.
+        from core.bridge import request
+        current = request(agent, request_id=parent, wait=0, limit=1)
+        if current["status"] in ("unknown", "pending"):
+            return {"request_id": parent, "follow_up_id": rid, "status": "rejected", "delivery": "not_sent",
+                    "reason": "turn_not_verified", "action": "Check get_result with the original request_id. Do not resend."}
+        if current["status"] != "running":
+            raise ValueError("turn_not_active")
+        original = db.execute("SELECT * FROM tickets WHERE id=?", (parent,)).fetchone()
     if original["state"] not in ("pending", "running"):
         raise ValueError("turn_not_active")
     receipt = {"request_id": parent, "follow_up_id": rid, "status": "unknown", "delivery": "unconfirmed"}
@@ -121,7 +144,6 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
             raise ValueError("follow_up_busy")
     except sqlite3.IntegrityError:
         raise ValueError("request_conflict") from None
-    adapter = ADAPTERS[agent]
     cursor = json.loads(original["cursor"])
     updated = None
     try:
@@ -132,6 +154,7 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
                 raise ValueError("turn_changed")
             updated = candidate
         receipt.update(adapter.steer(sid, parent, cursor, message))
+        receipt.update(notification(db, parent))
     except json.JSONDecodeError:
         receipt["reason"] = "steer_unconfirmed"
     except ValueError as exc:

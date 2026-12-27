@@ -18,9 +18,12 @@ def receipt_error(reason):
             "action": "Cannot verify the original turn. Stop polling. Delivery is uncertain. Report the request ID."}
 
 
+READ_BACKOFF = (2, 6, 15, 30, 60)
+
+
 def background_read(agent, rid, wait, deadline):
     """Give a restarting guest a bounded grace period. Never replay a write."""
-    for delay in (0, 2, 6, 15, 30, 60):
+    for delay in (0, *READ_BACKOFF):
         if delay:
             if time.time() + delay >= deadline:
                 break
@@ -219,7 +222,10 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 try:
                     reserve(db, agent, sid, request_id, digest, cursor, queued=_dequeue)
                 except ValueError as exc:
-                    if str(exc) == "request_or_session_busy" and can_queue and not _dequeue:
+                    if str(exc) == "request_or_session_busy" and can_queue:
+                        if _dequeue:
+                            # The previous turn recovered while this worker waited for idle.
+                            raise ValueError("busy") from None
                         return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
                     raise
             try:
@@ -278,17 +284,32 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 # Keep a verified interruption stable across subsequent turns and reboots.
                 terminal = {k: data[k] for k in ("status", "delivery", "reason", "action", "via") if k in data}
                 next_cursor = json.dumps([*cursor[:3], {**cursor[3], "terminal": terminal}])
-            changed = db.execute("UPDATE tickets SET state=?,cursor=? WHERE id=? AND cursor=? "
-                                 "AND state IN ('pending','running','unknown')",
-                                 (data["status"], next_cursor, request_id, saved_cursor)).rowcount
+            if old and old["state"] == "failed" and data["status"] == "running":
+                # An old reader may have treated a recoverable error as terminal.
+                # Respect the unique active slot and never revive a superseded turn.
+                changed = (hasattr(a, "can_recover") and a.can_recover(cursor) and db.execute(
+                    "UPDATE OR IGNORE tickets SET state='running' WHERE id=? AND state='failed' AND cursor=? "
+                    "AND NOT EXISTS (SELECT 1 FROM tickets newer WHERE newer.agent=tickets.agent "
+                    "AND newer.sid=tickets.sid AND newer.rowid>tickets.rowid AND newer.state IN ('done','failed'))",
+                    (request_id, saved_cursor)).rowcount)
+            else:
+                changed = db.execute("UPDATE tickets SET state=?,cursor=? WHERE id=? AND cursor=? "
+                                     "AND state IN ('pending','running','unknown')",
+                                     (data["status"], next_cursor, request_id, saved_cursor)).rowcount
             if not changed:
                 latest = db.execute("SELECT state,cursor FROM tickets WHERE id=?", (request_id,)).fetchone()
                 if latest["state"] == "done" and (not old or old["state"] != "done"):
                     return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
                 if latest["state"] == "failed" and latest["cursor"] != saved_cursor:
                     return request(agent, request_id=request_id, wait=0, limit=limit, offset=offset)
-                if latest["cursor"] != saved_cursor or latest["state"] == "abandoned":
-                    return {"request_id": request_id, "status": latest["state"]}
+                if latest["cursor"] != saved_cursor or latest["state"] == "abandoned" or (
+                        data["status"] == "running" and latest["state"] != "running"):
+                    return {"request_id": request_id, "status": latest["state"], **notification(db, request_id)}
+        if (old and old["state"] in ("failed", "unknown") and data["status"] in ("running", "done")
+                and changed and data.get("notification")):
+            from core.completion import resume
+            resume(db, request_id)
+            data.update(notification(db, request_id))
         if "text" in data:
             text = data["text"]
             data["text"] = text[offset:offset + limit]

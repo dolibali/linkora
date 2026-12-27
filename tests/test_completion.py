@@ -85,6 +85,40 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(invoke(self.target, "get_result", {"request_id": "return01"})["reason"], "turn_interrupted")
         self.assertEqual([c.args[3] for c in self.send.call_args_list], ["test", None, None])
 
+    def test_exhausted_read_can_restore_only_the_unsent_watch(self):
+        self.send_async()
+        self.send.side_effect = RuntimeError("manager_timeout")
+        with patch("core.bridge.time.sleep"), patch.object(completion, "receipt") as wake:
+            completion.worker("return01")
+            wake.assert_not_called()
+        self.assertEqual(self.state(), "failed")
+        self.send.side_effect = None
+        self.send.return_value = {"status":"running"}
+        for _ in range(2):
+            data = invoke(self.target, "get_result", {"request_id":"return01", "wait":0})
+            self.assertEqual(data["notification"], "watching")
+        self.assertEqual(self.launch.call_count, 2)
+        self.send.return_value = {"status":"done", "text":"final"}
+        with patch.object(completion, "receipt", return_value="delivered") as wake:
+            completion.worker("return01")
+            completion.worker("return01")
+            wake.assert_called_once_with("codex", self.caller, "return01", self.target, "done")
+        self.assertEqual([c.args[3] for c in self.send.call_args_list if c.args[3]], ["test"])
+
+    def test_watch_ignores_stale_failure_after_recovery(self):
+        self.send_async()
+        def read(*args):
+            if self.send.call_count == 1:
+                self.send.return_value = {"status":"running"}
+                bridge.request(self.target, request_id="return01", wait=0)
+                return {"status":"failed"}
+            self.send.return_value = {"status":"done", "text":"final"}
+            return bridge.request(self.target, request_id="return01", wait=0)
+        with patch.object(completion, "background_read", side_effect=read), \
+                patch.object(completion, "receipt", return_value="delivered") as wake:
+            completion.worker("return01")
+            wake.assert_called_once_with("codex", self.caller, "return01", self.target, "done")
+
     def test_ambiguous_read_never_retries_or_wakes(self):
         self.send_async()
         self.send.side_effect = ValueError("transcript_changed")

@@ -185,6 +185,12 @@ class DesktopAdapter(AbstractContextManager):
         return [*cursor, {"peer": digest}]
 
     @staticmethod
+    def can_recover(cursor):
+        # Only these reads verify the original prompt at its saved transcript offset.
+        return (isinstance(cursor, list) and len(cursor) == 4 and isinstance(cursor[3], dict)
+                and "terminal" not in cursor[3] and bool(cursor[3].get("peer") or cursor[3].get("composer")))
+
+    @staticmethod
     def with_follow_up(cursor, digest):
         if len(cursor) != 4 or not isinstance(cursor[3], dict):
             raise ValueError("unbound_turn")

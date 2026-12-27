@@ -107,6 +107,16 @@ def watch(origin, result, *, inline=False):
     return result
 
 
+def resume(db, rid):
+    # Only failed *before* sending. Never reclaim queued or uncertain receipts.
+    if db.execute("UPDATE notifications SET state='watching' WHERE id=? AND state='failed' "
+                  "AND expires>unixepoch()", (rid,)).rowcount:
+        try:
+            launch(rid)
+        except OSError:
+            db.execute("UPDATE notifications SET state='failed' WHERE id=? AND state='watching'", (rid,))
+
+
 def receipt(source, origin, rid, target, status):
     # Never embed the other model's output in a new prompt. A matching task
     # can read it as tool data with the same request ID.
@@ -144,17 +154,25 @@ def worker(rid):
                     continue
                 if status in ("pending", "running") or data.get("reason") == "awaiting_new_session":
                     continue
-                if status not in ("done", "failed"):
+                exhausted = (status == "unknown" and data.get("reason") in
+                             getattr(ADAPTERS[target], "transient_read_errors", ()))
+                if not exhausted and status not in ("done", "failed"):
                     state = "cancelled" if status == "abandoned" else "unconfirmed"
                     break
-                # Claim before external I/O. Even after an ambiguous queue
-                # failure a second worker must never submit another message.
-                if not db.execute("UPDATE notifications SET state='sending' WHERE id=? AND state='watching' "
+                # Claim only the state we observed. An exhausted read never sent
+                # anything, so a subsequent verified recovery can rearm its watch.
+                if not db.execute("UPDATE notifications SET state=? WHERE id=? AND state='watching' "
                                   "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?)",
-                                  (rid, rid, status)).rowcount:
+                                  ("failed" if exhausted else "sending", rid, rid, status)).rowcount:
+                    if db.execute("SELECT 1 FROM notifications WHERE id=? AND state='watching'", (rid,)).fetchone():
+                        continue  # Another reader recovered or completed this turn.
+                    return
+                if exhausted:
                     return
                 phase = "sending"
                 state = receipt(source, sid, rid, target, status)
+                if state == "failed":  # Once attempted, delivery cannot be retried safely.
+                    state = "unconfirmed"
                 break
         except Exception:
             state = "unconfirmed"

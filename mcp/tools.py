@@ -139,7 +139,9 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None):
         result = deliver(agent, name, opts)
     status = result.get("status")
     if status in ("queued", "pending", "running"):
-        if result.get("follow_up_id"):
+        if result.get("notification") in ("queued", "delivered", "unconfirmed", "expired", "failed"):
+            result["action"] = "No new notice. Use get_result with the original request_id and wait=120. Do not resend."
+        elif result.get("follow_up_id"):
             result.setdefault("action", "Shares the original result and callback. Do not resend.")
         elif result.get("notification") in ("watching", "sending"):
             result["action"] = "Wait for one completion notice. No polling."

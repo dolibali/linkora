@@ -215,6 +215,93 @@ class OutboxTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "turn_not_active"):
             self.send("amend02", follow_up_to="parent1")
 
+    def test_recovered_turn_keeps_queue_and_one_original_callback(self):
+        source = "codex:" + str(uuid4())
+        completion.watch(source, self.send("parent1"))
+        self.db.execute("UPDATE tickets SET state='failed'")
+        self.prepare.side_effect = ValueError("busy")
+        self.assertEqual(self.send("queued1")["status"], "queued")
+        self.prepare.side_effect = None
+        self.exchange.return_value = {"status":"running"}
+        result = bridge.request("claude_manager", request_id="parent1", wait=0)
+        self.assertEqual((result["status"], result["notification"]), ("running", "watching"))
+        self.assertEqual(self.db.execute("SELECT state FROM tickets WHERE id='parent1'").fetchone()[0], "running")
+        with patch.object(ClaudeManager, "steer", return_value={"status":"pending"}) as steer:
+            self.assertEqual(self.send("amend01", follow_up_to="parent1")["request_id"], "parent1")
+            self.assertTrue(self.send("amend01", follow_up_to="parent1")["replayed"])
+            steer.assert_called_once()
+        self.exchange.return_value = {"status":"done", "text":"amended"}
+        with patch.object(completion, "receipt", return_value="delivered") as wake:
+            completion.worker("parent1")
+            completion.worker("parent1")
+            wake.assert_called_once_with("codex", source.split(":")[1], "parent1", "claude_manager", "done")
+        self.drain("queued1")
+        self.drain("queued1")
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list if c.args[3]],
+                         ["body-parent1", "body-queued1"])
+
+    def test_direct_amendment_recovers_without_reissuing_a_notice(self):
+        for index, state in enumerate(("queued", "delivered", "unconfirmed", "sending", "expired")):
+            with self.subTest(state=state):
+                parent = f"parent{index}"
+                completion.watch("codex:" + str(uuid4()), self.send(parent), inline=True)
+                self.db.execute("UPDATE tickets SET state='failed' WHERE id=?", (parent,))
+                self.db.execute("UPDATE notifications SET state=? WHERE id=?", (state, parent))
+                self.exchange.reset_mock()
+                self.exchange.return_value = {"status":"running"}
+                with patch.object(ClaudeManager, "steer", return_value={"status":"pending"}) as steer:
+                    result = self.send(f"amend0{index}", follow_up_to=parent)
+                    self.assertEqual(result["notification"], state)
+                    steer.assert_called_once()
+                self.assertEqual([c.args[3] for c in self.exchange.call_args_list], [None])
+                self.exchange.return_value = {"status":"done", "text":"amended"}
+                bridge.request("claude_manager", request_id=parent, wait=0)
+                with patch.object(completion, "receipt") as wake:
+                    completion.worker(parent)
+                    wake.assert_not_called()
+                self.launch.assert_not_called()
+                self.exchange.return_value = {"status":"pending"}
+
+    def test_failed_turn_cannot_displace_another_active_request(self):
+        self.send("parent1")
+        self.db.execute("UPDATE tickets SET state='failed'")
+        self.send("newtask")
+        self.exchange.return_value = {"status":"running"}
+        data = bridge.request("claude_manager", request_id="parent1", wait=0)
+        self.assertNotEqual(data["status"], "running")
+        with patch.object(ClaudeManager, "steer") as steer, self.assertRaisesRegex(ValueError, "turn_not_active"):
+            self.send("amend01", follow_up_to="parent1")
+        steer.assert_not_called()
+        self.assertEqual([r["request_id"] for r in store.pending("claude_manager")], ["newtask"])
+
+    def test_queue_keeps_its_slot_if_recovery_wins_during_idle_wait(self):
+        self.send("parent1")
+        self.assertEqual(self.send("queued1")["status"], "queued")
+        self.db.execute("UPDATE tickets SET state='failed' WHERE id='parent1'")
+        def prepare(sid, idle_wait):
+            if self.prepare.call_count == 2:
+                self.exchange.return_value = {"status":"running"}
+                self.assertEqual(bridge.request("claude_manager", request_id="parent1", wait=0)["status"], "running")
+                self.exchange.return_value = {"status":"done", "text":"finished"}
+            return [1, 2, 3]
+        self.prepare.side_effect = prepare
+        with patch("core.outbox.time.sleep"):
+            self.drain("queued1")
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list],
+                         ["body-parent1", None, None, "body-queued1"])
+
+    def test_queue_retries_discovery_only_before_submission(self):
+        from core.errors import LaunchIssue
+        self.prepare.side_effect = [ValueError("busy"), LaunchIssue("guest", "manager_timeout", "wait"), [1,2,3]]
+        self.send("queued1")
+        self.exchange.side_effect = LaunchIssue("guest", "manager_timeout", "wait")
+        with patch("core.outbox.time.sleep") as sleep:
+            self.drain("queued1")
+            self.drain("queued1")
+            sleep.assert_called_once_with(2)
+        self.exchange.assert_called_once()
+        self.assertEqual(store.pending("claude_manager")[0]["state"], "unknown")
+
     def test_rejected_amendment_restores_cursor(self):
         self.send("parent1")
         with patch.object(ClaudeManager, "steer", side_effect=ValueError("turn_not_active")):
