@@ -9,7 +9,7 @@ BOOL = {"type": "boolean"}
 RID = {**STR, "pattern": "^[A-Za-z0-9_-]{6,48}$"}
 PAGE = {"wait": {"type": "integer", "minimum": 0, "maximum": 600, "default": 30},
         "limit": {"type": "integer", "minimum": 1, "maximum": 16000, "default": 2400}}
-SEND = {"message": {**STR, "description": "Task, scope, expected result. Skip introductions and routing."},
+SEND = {"message": {**STR, "description": "Task, scope, outcome. Skip introductions and routing."},
         "request_id": RID, "model": STR, "effort": STR, **PAGE}
 
 
@@ -19,7 +19,7 @@ def peers(allowed):
 
 def instructions(allowed):
     return ("Prefer these tools to contact another agent app (" + ", ".join(peers(allowed))
-            + "). Ask if ambiguous. For long tasks set notify=true and wait for the notice without polling.")
+            + "). Ask if ambiguous. Use wait=120 this turn or notify=true for background work.")
 
 
 @lru_cache(maxsize=16)
@@ -46,23 +46,23 @@ def tools(allowed):
         opts["wake"] = BOOL
     add("list_sessions", "Find sessions by title or UUID.", opts)
     send = {**SEND, "notify": {**BOOL, "default": False, "description":
-            "Use for reviews, coding or queued/parallel work. One notice, wait defaults to 0."}}
+            "One notice when idle. End your turn. Default wait=0."}}
     owner = {"steerable": {**BOOL, "description":
              "Use App Server for idle threads. Enables steering, no interactive approvals."}} if "codex" in names else {}
-    follow = {**RID, "description": "Original request_id. Shares result/notice. Use a fresh ID, omit settings and notify."}
+    follow = {**RID, "description": "Original request_id. Shares result/notice. Fresh ID, omit settings and notify."}
     if "codex" in names:
         follow["pattern"] = "^([A-Za-z0-9_-]{6,48}|turn:[a-f0-9-]{36})$"
         follow["description"] += " Or use list_sessions(query=sid).follow_up_to for live turns (delivery only, may queue)."
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
-    add("create_session", "Start a task in another agent app. Unique request_id, absolute cwd, optional worktree.",
+    add("create_session", "Start another agent session. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
-    add("send_message", "Message another agent. Queue if busy or amend with follow_up_to. Omit unchanged settings. No approvals or refused tasks.",
+    add("send_message", "Message another agent. Queues if busy. Amend via follow_up_to. Omit unchanged settings. No approvals or refused tasks.",
         {"sid": STR, **send, **owner, "follow_up_to": follow},
         ("sid", "message"))
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Recover an exact draft sent manually."}
-    add("get_result", "Read after notice, or wait=120 if notify is off. Page via offset=next_offset. Stop on final or retryable=false.",
+    add("get_result", "Read after notice or wait=120 this turn. Page via offset=next_offset. Stop on final or retryable=false.",
         read, ("request_id",), read=True)
     return entries
 
@@ -146,20 +146,29 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
         result = read_result(agent, opts, origin, caller)
     else:
         result = deliver(agent, name, opts)
-    if result.get("delivery") == "native_queue":
+    if result.get("delivery") == "native_queue" or result.get("retryable") is False:
         return result
     status = result.get("status")
-    if status in ("queued", "pending", "running"):
-        if result.get("notification") in ("queued", "delivered", "unconfirmed", "expired", "failed"):
+    notice = result.get("notification")
+    binding = notice == "watching" and result.get("reason") == "awaiting_new_session"
+    if status in ("queued", "pending", "running") or binding:
+        if notice == "watching":
+            # The caller stays busy during sleep, so its own notice cannot arrive.
+            result["action"] = ("Notice when idle. End your turn when ready. No polling or sleeping. "
+                                "Need results this turn? get_result(wait=120).")
+        elif notice == "sending":
+            result["action"] = "Notice in flight. No polling or sleeping."
+        elif notice in ("queued", "delivered", "unconfirmed", "expired", "failed"):
             result["action"] = "No new notice. Use get_result(wait=120) with the same ID. Do not resend."
-        elif result.get("follow_up_id"):
-            result.setdefault("action", "Shares the original result and callback. Do not resend.")
-        elif result.get("notification") in ("watching", "sending"):
-            result["action"] = "Wait for one notice. No polling."
-        elif status == "queued" or opts.get("wait", 0) < 30:
-            result.setdefault("action", "Use get_result with this request_id and wait=120.")
+            return result
+        else:
+            result.setdefault("action", "Use get_result(wait=120) with this request_id.")
         if status == "queued":
-            result["action"] = "Queued. Do not repeat. " + result["action"]
+            result["action"] = "Do not repeat. " + result["action"]
+        elif result.get("follow_up_id"):
+            result["action"] = "Shared result. Do not resend. " + result["action"]
+        elif binding:
+            result["action"] = "Do not resend. " + result["action"]
     return result
 
 

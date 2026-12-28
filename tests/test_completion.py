@@ -44,10 +44,12 @@ class CompletionTests(unittest.TestCase):
         for idx, (agent, meta) in enumerate(((self.target, {"threadId": self.caller}),
                                              ("codex", {"claudecode/sessionId": self.caller}))):
             self.assertIn("notify=true", instructions(agent))
+            self.assertIn("wait=120", instructions(agent))
             catalog = {t["name"]: t for t in tools(agent)}
             for name in ("send_message", "create_session"):
                 field = catalog[name]["inputSchema"]["properties"]["notify"]
                 self.assertFalse(field["default"])
+                self.assertIn("idle", field["description"])
             for explicit in (False, True):
                 args = dict(self.args, request_id=f"optout{idx}{int(explicit)}", sid=str(uuid4()))
                 if explicit:
@@ -61,6 +63,46 @@ class CompletionTests(unittest.TestCase):
                     self.assertNotIn("notification", result)
                     check.assert_not_called()
         self.launch.assert_not_called()
+
+    def test_inline_wait_both_ways_never_launches_a_watcher(self):
+        with patch.object(Codex, "prepare", return_value="before"):
+            for idx, (agent, exchange) in enumerate(((self.target, self.send), ("codex", self.codex.exchange))):
+                with self.subTest(agent=agent):
+                    args = dict(self.args, request_id=f"inline{idx}", wait=120)
+                    args.pop("notify")
+                    exchange.side_effect = [{"status":"running"}, {"status":"done", "text":"answer"}]
+                    first = invoke(agent, "send_message", args)
+                    self.assertIn("get_result(wait=120)", first["action"])
+                    reply = invoke(agent, "get_result", dict(request_id=first["request_id"], wait=120))
+                    self.assertEqual(reply["text"], "answer")
+                    self.assertNotIn("action", reply)
+                    sent, read = exchange.call_args_list
+                    self.assertTrue(sent.args[3].endswith(args["message"]))
+                    self.assertEqual((sent.args[4], read.args[3], read.args[4]), (120, None, 120))
+        self.launch.assert_not_called()
+
+    def test_unbound_new_session_with_watcher_does_not_suggest_resubmission(self):
+        args = dict(request_id="return01", message="one", notify=True)
+        pending = dict(request_id="return01", status="unknown", reason="awaiting_new_session",
+                       delivery="unknown", action="Check get_result later. Do not resend.")
+        with patch("core.session.create_session", return_value=pending) as start:
+            data = dispatch(self.target, self.target, "create_session", args, origin={"threadId":self.caller})
+        self.assertIn("End your turn", data["action"])
+        self.assertIn("Do not resend", data["action"])
+        self.assertEqual(data["notification"], "watching")
+        start.assert_called_once()
+        self.launch.assert_called_once_with("return01")
+
+    def test_notice_advice_respects_dispatch_state_and_final_errors(self):
+        for notice in ("sending", "expired", "failed", "unconfirmed", "queued", "delivered"):
+            result = dict(status="running", notification=notice)
+            with patch("core.bridge.request", return_value=result):
+                data = invoke(self.target, "get_result", {"request_id":"return01"})
+            self.assertNotIn("End your turn", data["action"])
+            self.assertIn("No polling" if notice == "sending" else "get_result(wait=120)", data["action"])
+        stop = dict(status="running", notification="watching", retryable=False, action="Stop.")
+        with patch("core.bridge.request", return_value=stop):
+            self.assertEqual(invoke(self.target, "get_result", {"request_id":"return01"})["action"], "Stop.")
 
     def test_immediate_pending_reads_back_off_and_stop_after_consumption(self):
         self.send_async()
@@ -95,6 +137,7 @@ class CompletionTests(unittest.TestCase):
         first = self.send_async()
         self.assertEqual(first["notification"], "watching")
         self.assertIn("No polling", first["action"])
+        self.assertIn("End your turn", first["action"])
         self.assertEqual(self.send.call_args.args[-1], 0)
         self.send.return_value = {"status":"done", "text":"sensitive reply"}
         self.codex.turns.side_effect = [{"data":[{"id":"prev", "status":"inProgress"}]},

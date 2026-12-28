@@ -55,7 +55,9 @@ Older connections pick up the relay on their next normal MCP reconnect. If the r
 | `send_message` | Send a separate task by `sid`, or amend a running task with `follow_up_to`. |
 | `get_result` | Retrieve the reply using the original `request_id`. Supports waiting and pagination. |
 
-Notifications are off by default. For a quick reply, set `wait` in seconds. For long reviews, coding or queued/parallel tasks, set `notify=true`. When `notification=watching`, wait for the notice without polling. Linkora waits for the original conversation to be idle before sending a brief notice with the request ID. If that session reads the final result with `get_result` before dispatch, the notice is skipped. Notifications require caller metadata and may consume another model turn.
+**Need the reply this turn?** Set `wait=120` for up to 120 seconds. If still pending or queued, call `get_result` with the same `request_id` and `wait=120`. Notifications are off by default.
+
+**Working in the background?** Set `notify=true`. On `notification=watching`, finish other work and end your turn. Sleeping or polling keeps the caller busy and delays the notice. If you need the result sooner, use the same `get_result` call. A final read by the caller before dispatch skips the notice. Notifications require caller metadata and may start another model turn.
 
 **Busy sessions.** Independent tasks wait in order and keep their own receipts. To amend a running task, send to the same session with a fresh `request_id` and `follow_up_to` set to the original ID. Read the original result and reuse its callback. Claude may process a late update in the next turn.
 

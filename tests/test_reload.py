@@ -403,6 +403,33 @@ def stub(cls):
             self.append("adapters/" + module + "/__init__.py", "from core.fixture import stub\nstub(" + cls + ")")
         self.install(2)
 
+    def test_both_callers_can_switch_to_an_inline_read_before_going_idle(self):
+        self.install_peers()
+        tasks = []
+        for i, target in enumerate(("claude_manager", "codex")):
+            origin = "threadId" if target == "claude_manager" else "claudecode/sessionId"
+            opts = dict(target=target, meta={origin: str(uuid4())})
+            sid = str(uuid4())
+            self.send(i, name="send_message", sid=sid, message="review", notify=True, **opts)
+            receipt = self.result(i)
+            self.assertEqual(receipt["notification"], "watching")
+            self.assertIn("End your turn", receipt["action"])
+            self.assertIn("get_result(wait=120)", receipt["action"])
+            tasks.append(dict(opts, request_id=receipt["request_id"]))
+        for i, opts in enumerate(tasks):
+            self.send(i, name="get_result", wait=120, limit=1, **opts)
+        # Both foreground reads must be waiting before the two callbacks can race them.
+        with closing(sqlite3.connect(self.root / ".state/requests.db")) as db:
+            self.wait_for(lambda: db.execute("SELECT count(*) FROM notification_reads").fetchone()[0] == 2)
+        (self.root / "release").touch()
+        replies = [self.receive(), self.receive()]
+        self.assertEqual({row["id"] for row in replies}, {0, 1})
+        for row in replies:
+            data = json.loads(row["result"]["content"][0]["text"])
+            self.assertEqual(data["request_id"], tasks[row["id"]]["request_id"])
+            self.assertEqual((data["status"], data["notification"], data["text"]), ("done", "consumed", "好"))
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["send", "send"])
+
     def test_interrupted_send_and_read(self):
         self.install_peers()
         for target in ("codex", "claude_manager"):
@@ -440,7 +467,10 @@ def stub(cls):
                 self.wait_for((self.root / "reading").exists)
                 second = f"second{index}"
                 self.send(2, name="send_message", request_id=second, message="queued", **opts)
-                self.assertEqual(self.result(2)["status"], "queued")
+                queued = self.result(2)
+                self.assertEqual(queued["status"], "queued")
+                self.assertIn("End your turn", queued["action"])
+                self.assertIn("Do not repeat", queued["action"])
                 amend = dict(**where, request_id=f"amend{index}", follow_up_to=parent, message="pause-steer")
                 self.send(3, name="send_message", **amend)
                 self.wait_for((self.root / "steering").exists)
