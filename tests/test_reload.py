@@ -187,7 +187,7 @@ Codex.label = __version__ + "/" + str(os.getpid())
         self.send(3, "tools/list")
         self.assertEqual(self.receive()["method"], "notifications/tools/list_changed")
         updated = self.receive()["result"]["tools"]
-        self.assertEqual([t["name"] for t in updated if "Write the task in English." in str(t)],
+        self.assertEqual([t["name"] for t in updated if "Write the message in English." in t["description"]],
                          ["create_session", "send_message"])
         config.unlink()
         self.send(4, "tools/list")

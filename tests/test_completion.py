@@ -392,7 +392,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_probe_is_explicit_and_reports_caller_permission_independently(self):
         with patch.object(Codex, "probe",return_value="running"), patch(
-                "adapters.gui.accessibility",return_value="denied") as ax:
+                "adapters.gui.permissions",return_value={"accessibility":"denied"}) as ax:
             invoke("codex","list_agents",{})
             ax.assert_not_called()
             row = invoke("codex","list_agents",{"probe":True})["agents"][0]

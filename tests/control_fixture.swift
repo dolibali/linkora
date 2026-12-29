@@ -61,7 +61,7 @@ struct Test {
             return "submitted"
         }
         precondition(outcome == "submitted" && attempts == 3)
-        for reason in ["wrong_desktop", "window_changed", "approval_pending", "gui_busy"] {
+        for reason in ["wrong_desktop", "window_changed", "approval_pending", "gui_busy", "screen_access_required"] {
             var runs = 0
             do {
                 try await withDesktopRetry { _ -> Void in runs += 1; throw Block(reason) }

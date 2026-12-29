@@ -107,7 +107,8 @@ class DesktopAdapter(AbstractContextManager):
         if not data.get("desktop_offline"):
             return data
         with launch_lock(self.lock_name):
-            if self.call("desktop").get("desktop_offline"):
+            opened = self.call("desktop").get("desktop_offline")
+            if opened:
                 self.runtime.open_desktop()
             end = time.monotonic() + 15
             while time.monotonic() < end:
@@ -117,7 +118,7 @@ class DesktopAdapter(AbstractContextManager):
                     return data
             if data.get("desktop_offline"):
                 raise LaunchIssue("desktop", "desktop_not_ready", self.help)
-            return data
+            return {**data, "desktop_open_requested": opened}
 
     def configure(self, stack, sid, cursor, model, effort):
         from adapters.gui import configure, desktop_operation
@@ -143,23 +144,36 @@ class DesktopAdapter(AbstractContextManager):
             return info["cursor"]
         # Recovery never types a prompt or sends by title. Only the exact UUID
         # becoming active again can unlock the existing inbox transport.
-        from adapters.gui import desktop_operation, open_history
+        from adapters.gui import desktop_operation
         with desktop_operation():
             self.runtime.unique_account()
             try:
-                candidate = self.call("restore_target", sid=sid)
-            except ValueError as exc:
-                raise LaunchIssue("session", str(exc), self.help) from None
-            if "cursor" in candidate:
-                return candidate["cursor"]
-            if candidate.get("opened") != "desktop_cli":
-                if not candidate.get("name"):
-                    raise LaunchIssue("session", "session_not_active", self.help)
-                open_history(candidate["name"], group=candidate.get("group"), agent=self.target)
-            found = self.call("await_active", sid=sid, wait=8)
-            if "cursor" not in found:
-                raise LaunchIssue("session", "restore_unconfirmed", self.help)
-            return found["cursor"]
+                return self.restore_history(sid)
+            except LaunchIssue as exc:
+                if str(exc) != "viewer_not_open" or info.get("desktop_open_requested"):
+                    raise
+            # The guest is running, but the Mac viewer has no window. Open
+            # it once, then recheck the UUID and idle state before navigation.
+            with launch_lock(self.lock_name):
+                self.runtime.open_desktop()
+            return self.restore_history(sid)
+
+    def restore_history(self, sid):
+        from adapters.gui import open_history
+        try:
+            candidate = self.call("restore_target", sid=sid)
+        except ValueError as exc:
+            raise LaunchIssue("session", str(exc), self.help) from None
+        if "cursor" in candidate:
+            return candidate["cursor"]
+        if candidate.get("opened") != "desktop_cli":
+            if not candidate.get("name"):
+                raise LaunchIssue("session", "session_not_active", self.help)
+            open_history(candidate["name"], group=candidate.get("group"), agent=self.target)
+        found = self.call("await_active", sid=sid, wait=8)
+        if "cursor" not in found:
+            raise LaunchIssue("session", "restore_unconfirmed", self.help)
+        return found["cursor"]
 
     def draft(self, message="", cwd=None, base_commit=None):
         url = code_link(message, window=True, cwd=cwd)

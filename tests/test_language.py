@@ -43,7 +43,7 @@ class LanguageTests(unittest.TestCase):
         self.configure('discussion_language = "en"\n#' + "x" * language.MAX_CONFIG_BYTES)
         self.assertEqual(language.current(), "")
 
-    def test_only_message_descriptions_change_in_both_directions(self):
+    def test_sender_rule_visible_in_tool_and_argument_in_both_directions(self):
         for target in ("codex", "claude_manager", "claude_desktop"):
             self.configure('discussion_language = ""')
             original = tools(target)
@@ -53,8 +53,13 @@ class LanguageTests(unittest.TestCase):
             for before, after in zip(original, tools(target), strict=True):
                 if after["name"] in ("send_message", "create_session"):
                     desc = after["inputSchema"]["properties"]["message"]["description"]
-                    self.assertTrue(desc.endswith(" Write the task in Simplified Chinese."))
+                    self.assertTrue(after["description"].startswith("Write the message in Simplified Chinese."))
+                    self.assertIn("Translate tasks and follow-ups into Simplified Chinese", desc)
+                    self.assertIn("Preserve code, paths and quotes", desc)
                     self.assertNotIn("Simplified Chinese", str(before))
+                    self.assertEqual(before["inputSchema"]["required"], after["inputSchema"]["required"])
+                    if after["name"] == "send_message":
+                        self.assertEqual(after["inputSchema"]["properties"]["answer"], {"type": "string"})
                 else:
                     self.assertEqual(before, after)
             with self.assertRaisesRegex(ValueError, "invalid_tool_or_arguments"):

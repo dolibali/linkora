@@ -6,7 +6,7 @@
 
 | 工具 | 用途 | 主要参数 |
 |---|---|---|
-| `list_agents` | 查看本实例允许访问的目标和能力。默认不探测进程 | 可选 `probe=true` 查看应用或沙箱状态及当前调用路径的 macOS 辅助功能授权 |
+| `list_agents` | 查看本实例允许访问的目标和能力。默认不探测进程 | 可选 `probe=true` 查看运行状态和辅助功能权限。Manager 额外返回屏幕录制权限 `screen_capture` |
 | `list_models` | 查询模型和推理档位 | Codex 调用 App Server。Claude 短暂打开桌面菜单 |
 | `list_sessions` | 按标题或 UUID 片段查找会话，同时返回未完成请求 | 可选 `query`。Claude 目标支持 `wake=true` |
 | `create_session` | 新建会话并自动发送首条消息 | 必填 `request_id`、`message`。Codex 还需要绝对目录 `cwd` |
@@ -31,7 +31,9 @@ discussion_language = "zh-CN"
 
 支持简体中文 `zh-CN`、繁体中文 `zh-TW`、英语 `en`、日语 `ja`、韩语 `ko`、法语 `fr`、德语 `de`、西班牙语 `es`、葡萄牙语 `pt`、意大利语 `it` 和俄语 `ru`。代码不区分大小写。`zh`、`zh-Hans` 对应简体中文，`zh-Hant` 对应繁体中文。删除该项或设为空字符串可关闭。配置文件超过 16 KiB、无法解析或语言不受支持时沿用默认行为。
 
-以上面的设置为例，`create_session` 和 `send_message` 的 `message` 描述会提醒发送方用简体中文写任务。接收方看到的正文末尾会多一行「用简体中文回复。」提示计入 8192 字节上限，超长时会在投递前拒绝。Linkora 不翻译正文，不修改工具结果、回调通知或客户端的界面语言。模型是否遵循提示由模型决定。
+`create_session` 和 `send_message` 的工具说明及 `message` 参数都提示发送方用指定语言写正文和插话。比如设置 `en` 后，用户说「请检查登录模块」，发送方应写成 “Review the login module.”，保留代码、路径和引用原文。Linkora 在末尾加上 “Reply in English.”，提示接收方也用英语回复。两个方向规则相同，面向用户的答复仍按用户的语言交流。
+
+翻译由发送方模型完成。Linkora 不额外调用翻译服务，也不改写工具结果和回调通知。提示计入 8192 字节上限，超长时会在投递前拒绝。模型可能未遵循提示。
 
 - 新任务采用提交时的设置，排队后改配置也不会改变这条消息。按原请求号插话沿用原任务设置。直接对 Codex 的 `turn:` 插话时使用当前设置。
 - 保存配置后，下次查询工具列表或调用工具时检查更新。客户端缓存了旧描述时可刷新工具列表或重连 MCP。若共享服务在升级到 0.13.0 前已经启动，所有旧连接正常断开、服务退出后，新连接才会自动检测后续配置变更。
@@ -200,7 +202,7 @@ Manager 的图像操作可能短暂前置窗口和移动指针。单纯移动鼠
 ### 启动、会话与错误
 
 - **Claude Manager**。对新发送请求或显式唤起，先读沙箱状态，已运行就复用。沙箱停止时先确保 Manager 主程序已启动，再走 [Manager 官方启动命令](https://cmc.moe/zh-hans/docs/guides/terminal/)，代理检查由 Manager 处理。Linkora 不探测出口、不改代理、不直连、不重试启动。沙箱已运行而 Desktop 没打开时，尝试通过 Mac 辅助功能按账号找到 [打开桌面版](https://cmc.moe/zh-hans/docs/guides/desktop/) 按钮。需要 Manager 窗口有唯一匹配按钮。Manager 正在前台使用、权限不足、找不到按钮时停止。按钮加载期间最多等待约 5.5 秒，只发起一次点击，之后确认来宾进程已启动。
-- **已有会话**　Manager 内的独立任务等待目标空闲，插话须匹配原请求。桌面启动后会短暂等待原会话恢复，仍未激活时需手动打开。Codex 从最近 100 条未归档线程中筛选，最多返回 12 项。ChatGPT 已运行时，常规投递、回读和回调不会主动打开会话链接。休眠线程可能要手动打开才能消费队列，请先查原号。冷启动和显式切换桌面设置仍可能影响前台。
+- **已有会话**　Manager 内的独立任务等待目标空闲，插话须匹配原请求。桌面端运行时，历史会话仍可能处于未激活状态。Linkora 优先按会话 ID 恢复，必要时在查看器中查找。沙箱桌面仍运行但 Mac 查看器已关闭时，最多请求打开一次，然后重新核对会话和忙闲状态。只有确认原会话 ID 已激活后，才通过后台收件箱发送。Codex 从最近 100 条未归档线程中筛选，最多返回 12 项。ChatGPT 已运行时，常规投递、回读和回调不会主动打开会话链接。休眠线程可能要手动打开才能消费队列，请先查原号。冷启动和显式切换桌面设置仍可能影响前台。
 - **失败**。启动失败按 [MCP 工具错误](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling) 返回 `isError=true`。按 `stage` 定位步骤，`reason` 是脱敏分类，`action` 是处理提示。举例来说，`manager_proxy_error` 表示 Manager 报告代理问题。只有确认没有投递时才标记 `delivery=not_sent`。投递后结果不明先查原请求，切勿换号重复发送。识别到 Claude 的额度错误记录会返回 `claude_usage_limit`，不把错误正文当成回答，不自动重发。未产生错误记录时可能仍为等待状态。
 
 ### 界面变更时怎样恢复
@@ -306,7 +308,8 @@ Codex 插话 → 原任务连接或已验证的本机共享 App Server → turn/
 ./linkora setup
 ```
 
-- `doctor` 按目标报告版本、位置、运行状态、Codex CLI 登录和 App Server 连通性。可用 `./linkora doctor codex claude_manager` 缩小范围。它不启动桌面、不发送消息。首次检查界面权限会在本地编译控件程序。权限属于实际调用方，需用两端各自的 `list_agents(probe=true)` 复核。注册标志只说明发现同名服务，Claude 登录与额度仍由客户端确认。
+- `doctor` 按目标报告版本、位置、运行状态、Codex CLI 登录和 App Server 连通性。可用 `./linkora doctor codex claude_manager` 缩小范围。它不启动桌面、不发送消息。首次检查界面权限会在本地编译控件程序。注册标志只说明发现同名服务，Claude 登录与额度仍由客户端确认。
+- 用 `list_agents(probe=true)` 核对实际 MCP 进程的权限。共享服务可能由另一客户端启动，结果可能与终端里的 `doctor` 不同。Manager 的 `accessibility` 和 `screen_capture` 分别表示辅助功能和屏幕录制权限。活动会话的后台收发无需录屏。恢复 `inactive` 历史会话时，若无法通过桌面接口打开，识别沙箱画面需要屏幕录制权限。遇到 `screen_access_required` 且 `delivery=not_sent` 时，可手动打开原 Code 会话。确认没有从其他渠道发送后，用原会话 ID 和请求号重试一次。
 - `setup` **只打印命令或配置**。新机器核对后执行输出的注册命令，重连两端 MCP。已有同名服务时先核对，避免覆盖。移动 Linkora 或 Python 后重新生成并更新注册路径。Manager 可能将服务显示给新增账号，请核对启用范围。
 - 同时安装了两种 Claude 时，明确运行 `./linkora setup claude_manager` 或 `./linkora setup claude_desktop`。Manager 登记前先打开管理器。单账号自动识别，多个账号需设置 `LINKORA_MANAGER_ACCOUNT` 为唯一名称或 ID。生成的两端命令使用账号 ID，账号改名后仍能找到。多个沙箱同时活跃时，无法区分的桌面操作会停止。后台调用按选定 ID 执行。
 - 自动定位按显式配置、运行实例、macOS 应用登记和系统或用户应用目录查找。校验 Bundle ID 及可执行文件。登记包含安装副本与下载副本时优先唯一的标准安装，其他不明确的情况需要指定。可设置 `LINKORA_CODEX_APP`、`LINKORA_CLAUDE_APP`、`LINKORA_MANAGER_APP` 为绝对 .app 路径，用 `LINKORA_CODEX`、`LINKORA_CM` 指定命令。显式路径错误会停止。发现结果只在进程内复用 30 秒，文件移动、更新或配置变化时重新定位，无后台扫描。

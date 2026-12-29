@@ -37,6 +37,7 @@ ACTIONS = {
     "draft_text_mismatch": "The composer differs from the task. Check the unsent draft.",
     "clipboard_busy": "The clipboard is in use or cannot be saved safely. No message sent.",
     "target_not_visible": "Check that the intended desktop session is visible.",
+    "viewer_not_open": "Open the selected account's desktop in Claude Manager.",
     "model_confirmation_unverified": "Check the model name and switch warning in Claude. No message sent.",
     "gui_busy": "Desktop or session still busy. No message sent.",
     "gui_interrupted": "Focus was interrupted repeatedly. Check the original window. No message sent.",
@@ -79,12 +80,14 @@ def helper():
     return binary
 
 
-def accessibility(agent):
+def permissions(agent):
+    keys = ("accessibility", "screen_capture") if agent == "claude_manager" else ("accessibility",)
     try:
         with desktop_operation():
-            return run_control({"agent": agent, "operation": "accessibility"})
+            result = run_control({"agent": agent, "operation": "permissions"})
     except (LaunchIssue, OSError):
-        return "unknown"
+        result = {}
+    return {key: result[key] if result.get(key) in ("granted", "denied") else "unknown" for key in keys}
 
 
 def wait_for_idle(agent="claude_manager"):
@@ -119,6 +122,11 @@ def blocked(result, payload):
     """Bounded, non-executable menu feedback. No new MCP tool or remote click API."""
     reason = result["reason"]
     error = issue(reason)
+    if reason == "screen_access_required" and payload.get("operation") == "restore":
+        error.action = ("Inactive session. Screen Recording unavailable for history search. "
+                        "Ask the user to open the original Code session, then retry send_message once "
+                        "with the same sid and request_id if still unsent.")
+        return error
     if reason not in {"option_not_unique_or_unavailable", "menu_not_verified",
                       "effort_menu_not_verified", "model_control_unavailable",
                       "model_confirmation_unverified", "setting_not_verified",

@@ -75,6 +75,20 @@ class TargetTests(unittest.TestCase):
                 invoke("claude_manager","list_models",{})
             read.assert_not_called()
 
+    def test_manager_probe_distinguishes_screen_recording_from_accessibility(self):
+        with patch.object(ClaudeManager, "probe", return_value="running"), patch.object(gui, "run_control") as run:
+            invoke("claude_manager", "list_agents", {})
+            run.assert_not_called()
+            run.return_value = {"accessibility":"granted", "screen_capture":"denied", "unexpected":"ignored"}
+            row = invoke("claude_manager", "list_agents", {"probe":True})["agents"][0]
+            run.assert_called_once_with({"agent":"claude_manager", "operation":"permissions"})
+            self.assertEqual((row["accessibility"], row["screen_capture"]), ("granted","denied"))
+            self.assertNotIn("unexpected", row)
+            self.assertEqual(gui.permissions("codex"), {"accessibility":"granted"})
+            self.assertEqual(gui.permissions("claude_desktop"), {"accessibility":"granted"})
+            run.side_effect = gui.issue("gui_busy")
+            self.assertEqual(gui.permissions("claude_manager"), {"accessibility":"unknown", "screen_capture":"unknown"})
+
     def record(self, sid, name="test", archived=False):
         key = "local_" + str(uuid4())
         item = dict(sessionId=key, cliSessionId=sid, title=name, recordKind="ccd", isArchived=archived,
@@ -146,6 +160,29 @@ class TargetTests(unittest.TestCase):
             self.assertFalse(store.pending("claude_manager"))
             self.assertEqual(adapter.call.call_count,3)
 
+    def test_inactive_screen_denial_then_same_id_on_reactivated_session(self):
+        adapter = ClaudeManager(Mock())
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"old"}, {"cursor":[1,2,3]},
+                                         {"status":"done","text":"OK"}, {"status":"done","text":"OK"}])
+        args = dict(sid=self.sid, message="Check the change.", request_id="resume02")
+        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), \
+                patch.object(gui, "installation"), patch.object(gui, "helper", return_value="helper"), \
+                patch.object(gui.subprocess, "run") as ui:
+            gui.installation.return_value.path = "/Applications/Example.app"
+            ui.return_value.stdout = '{"status":"blocked","reason":"screen_access_required"}'
+            with self.assertRaisesRegex(desktop.LaunchIssue, "screen_access_required") as err:
+                invoke("claude_manager", "send_message", args)
+            blocked = err.exception.result()
+            self.assertEqual(blocked["delivery"], "not_sent")
+            self.assertIn("same sid and request_id", blocked["action"])
+            self.assertFalse(store.pending("claude_manager"))
+            self.assertEqual(invoke("claude_manager", "send_message", args)["text"], "OK")
+            self.assertTrue(invoke("claude_manager", "send_message", args)["replayed"])
+            ui.assert_called_once()
+            self.assertEqual(json.loads(ui.call_args.kwargs["input"])["operation"], "restore")
+        self.assertEqual([c.args[0] for c in adapter.call.call_args_list],
+                         ["prepare","restore_target","prepare","ask","result"])
+
     def test_official_open_and_identity_confirmation_skip_gui(self):
         adapter = ClaudeManager(Mock())
         adapter.call = Mock(side_effect=[{"inactive":True},{"opened":"desktop_cli"},{"cursor":[4,5,6]}])
@@ -188,6 +225,45 @@ class TargetTests(unittest.TestCase):
             self.assertEqual(adapter.prepare(self.sid), [1,2,3])
             ui.assert_not_called()
             adapter.call.assert_called_once_with("prepare",sid=self.sid)
+
+    def test_guest_survived_viewer_reopens_once_and_rechecks_exact_session(self):
+        adapter = ClaudeManager(Mock())
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"test"}, {"cursor":[4,5,6]}])
+        with patch.object(gui, "open_history", side_effect=gui.issue("viewer_not_open")) as click:
+            self.assertEqual(adapter.prepare(self.sid), [4,5,6])
+            click.assert_called_once()
+        adapter.runtime.open_desktop.assert_called_once()
+        self.assertEqual([c.args[0] for c in adapter.call.call_args_list],
+                         ["prepare","restore_target","restore_target"])
+        self.assertTrue(all(c.kwargs["sid"] == self.sid for c in adapter.call.call_args_list))
+
+    def test_missing_viewer_does_not_repeat_launch_or_retry_ambiguous_windows(self):
+        for reason in ("viewer_not_open", "target_not_visible", "window_changed", "screen_access_required"):
+            with self.subTest(reason=reason), patch.object(gui, "open_history", side_effect=gui.issue(reason)):
+                adapter = ClaudeManager(Mock())
+                adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"test"}, {"name":"test"}])
+                with self.assertRaisesRegex(desktop.LaunchIssue, reason):
+                    adapter.prepare(self.sid)
+                self.assertEqual(adapter.runtime.open_desktop.call_count, int(reason == "viewer_not_open"))
+
+    def test_new_busy_session_after_viewer_open_stops_navigation(self):
+        adapter = ClaudeManager(Mock())
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"test"}, ValueError("gui_busy")])
+        with patch.object(gui, "open_history", side_effect=gui.issue("viewer_not_open")) as click:
+            with self.assertRaisesRegex(desktop.LaunchIssue, "gui_busy"):
+                adapter.prepare(self.sid)
+            click.assert_called_once()
+        adapter.runtime.open_desktop.assert_called_once()
+
+    def test_cold_start_never_requests_a_second_viewer(self):
+        adapter = ClaudeManager(Mock())
+        adapter.call = Mock(side_effect=[{"desktop_offline":True}, {"desktop_offline":True},
+                                         {"inactive":True}, {"name":"test"}])
+        with patch("time.sleep"), patch("time.monotonic", side_effect=[0,1,16]), \
+                patch.object(gui, "open_history", side_effect=gui.issue("viewer_not_open")):
+            with self.assertRaisesRegex(desktop.LaunchIssue, "viewer_not_open"):
+                adapter.prepare(self.sid)
+        adapter.runtime.open_desktop.assert_called_once()
 
     def test_group_is_private_and_busy_session_blocks_restore(self):
         self.record(self.sid)

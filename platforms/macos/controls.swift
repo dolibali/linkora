@@ -427,11 +427,18 @@ final class Controls {
             $0.executableURL?.path == path &&
                 (!request.native || $0.bundleIdentifier == "com.anthropic.claudefordesktop")
         }
+        let restoring = request.managed && request.operation == "restore"
+        if restoring && apps.isEmpty { throw Block("viewer_not_open") }
         try check(apps.count == 1, "target_app_not_unique")
         app = apps[0]
         root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.6)
         guard let selected = attr(root, "AXFocusedWindow"), CFGetTypeID(selected) == AXUIElementGetTypeID() else {
+            // A running guest can outlive its viewer. Never reopen a hidden,
+            // minimized or ambiguous window based only on missing focus.
+            if restoring, let windows = attr(root, "AXWindows") as? [AXUIElement], windows.isEmpty {
+                throw Block("viewer_not_open")
+            }
             throw Block("target_not_visible")
         }
         window = selected as! AXUIElement
@@ -626,6 +633,10 @@ final class Controls {
                 let changeSettings = req.title != nil && (req.model != nil || req.effort != nil)
                 if req.managed && (mayTrust || req.operation != nil || req.submit == true || req.readBackText || changeSettings) {
                     if !ui.app.isActive {
+                        // Check for usable AX controls before raising an image-only viewer we cannot read.
+                        if req.operation == "restore" && !CGPreflightScreenCaptureAccess() {
+                            _ = try await ui.read()
+                        }
                         let previous = NSWorkspace.shared.frontmostApplication
                         try ui.guardWindow()
                         try check(ui.app.activate(options: []), "target_in_background")
@@ -667,6 +678,10 @@ final class Controls {
                 }
                 return (ui, view)
             } catch let e as Block {
+                if e.reason == "viewer_not_open", attempt < 4 {
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    continue
+                }
                 let settling = trustAttempted && e.reason == "folder_confirmation_required"
                 let retryRead = ["draft_not_verified","draft_caret_visible","draft_extra_text","draft_marker_missing",
                     "target_not_visible","model_control_unavailable","workspace_not_verified","window_changed"]

@@ -44,7 +44,7 @@ discussion_language = "en"
 
 Supported codes are `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es`, `pt`, `it` and `ru`. Remove the setting to turn it off. Missing, invalid or unsupported values leave the default in place.
 
-The two sending tools ask the sender to write the task in that language. Linkora appends a short request such as “Reply in English.” to the task. It makes no translation calls and leaves results and completion notices unchanged. The hint counts toward the 8,192-byte message limit. Queued tasks and follow-ups by request ID keep the original preference.
+With `en`, both sending tools ask the caller to write tasks and follow-ups in English even when the user writes in another language. Keep code, paths, quotations and exact choices intact. Linkora appends “Reply in English.” for the recipient. The sender handles translation. Linkora makes no translation calls and leaves results and completion notices unchanged. The hint counts toward the 8,192-byte message limit. Queued tasks and follow-ups by request ID keep the original preference.
 
 Changes apply on the next tool listing or call. Refresh the tool list or reconnect MCP if the client caches descriptions. A service started before 0.13.0 needs one normal reconnect of all clients to detect later config edits.
 
@@ -62,7 +62,7 @@ Older connections pick up the relay on their next normal MCP reconnect. If the r
 
 | Tool | What it does |
 | --- | --- |
-| `list_agents` | Show configured destinations. Pass `probe=true` to check status and accessibility. |
+| `list_agents` | Show configured destinations. Pass `probe=true` to check status, Accessibility and, for Manager, Screen Recording. |
 | `list_models` | List models and available effort levels. Claude may briefly open a menu. |
 | `list_sessions` | Find a session by title or UUID. Claude targets support explicit `wake=true`. |
 | `create_session` | Start a session and send the first task. Optionally choose a model, effort, workspace, worktree and base branch. Codex requires an absolute `cwd`. |

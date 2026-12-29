@@ -40,7 +40,7 @@ def tools(allowed):
             entry["annotations"] = {"readOnlyHint": True}
         entries.append(entry)
 
-    add("list_agents", "List agents and capabilities. Probe for status.", {"probe": BOOL}, read=True)
+    add("list_agents", "List agents and capabilities. Probe for status and permissions.", {"probe": BOOL}, read=True)
     add("list_models", "Models and reasoning levels. May open a menu.", {})
     opts = {"query": STR}
     if any(a.can_wake for a in adapters):
@@ -48,9 +48,13 @@ def tools(allowed):
     add("list_sessions", "Find sessions by title or UUID.", opts)
     send = {**SEND, "notify": {**BOOL, "default": False, "description":
             "One notice when idle. End your turn. Default wait=0."}}
+    outgoing = ""
     if code := language.current():
-        hint = f" Write the task in {language.LANGUAGES[code][0]}."
-        send["message"] = {**STR, "description": SEND["message"]["description"] + hint}
+        lang = language.LANGUAGES[code][0]
+        outgoing = f"Write the message in {lang}. "
+        send["message"] = {**STR, "description":
+            f"Task, scope, outcome. Translate tasks and follow-ups into {lang}. "
+            "Preserve code, paths and quotes. Skip introductions and routing."}
     owner = {"steerable": {**BOOL, "description":
              "Use App Server for idle threads. Enables steering, no interactive approvals."}} if "codex" in names else {}
     follow = {**RID, "description": "Original request_id. Shares result/notice. Fresh ID, omit settings and notify."}
@@ -58,9 +62,9 @@ def tools(allowed):
         follow["pattern"] = "^([A-Za-z0-9_-]{6,48}|turn:[a-f0-9-]{36})$"
         follow["description"] += " Or use list_sessions(query=sid).follow_up_to for live turns (delivery only, may queue)."
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
-    add("create_session", "Start another agent session. Unique request_id, absolute cwd, optional worktree.",
+    add("create_session", outgoing + "Start another agent session. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
-    add("send_message", "Message another agent with sid + message (queues if busy). Amend via follow_up_to. "
+    add("send_message", outgoing + "Message another agent with sid + message (queues if busy). Amend via follow_up_to. "
         "Use question_id + exact answer for technical choices. No approvals or refused tasks.",
         {"sid": STR, **send, **owner, "follow_up_to": follow, "question_id": STR, "answer": STR})
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
@@ -108,8 +112,8 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
                 try:
                     row["state"] = cls.probe()
                     if "effort" in cls.capabilities and row["state"] not in ("not_installed", "unavailable"):
-                        from adapters.gui import accessibility
-                        row["accessibility"] = accessibility(key)
+                        from adapters.gui import permissions
+                        row.update(permissions(key))
                 except LaunchIssue as exc:
                     row.update(state="unavailable", reason=str(exc), action=exc.action)
                 except (OSError, RuntimeError, ValueError):
