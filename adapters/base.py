@@ -6,6 +6,7 @@ class Adapter(Protocol):
     label: str
     capabilities: tuple[str, ...]
     origin_keys: tuple[str, ...]
+    report_progress: bool
 
     def sessions(self, *, history: bool, wake: bool, sid: str | None = None) -> list[dict]: ...
     def prepare(self, sid: str, *, idle_wait: int = 0): ...

@@ -10,6 +10,7 @@ from .transcript import draft_digests
 
 
 class DesktopAdapter(AbstractContextManager):
+    report_progress = True
     plain_first_turn = True
     isolated_draft = False
     can_trust_worktree = False
@@ -216,7 +217,7 @@ class DesktopAdapter(AbstractContextManager):
         if not text:
             self.runtime.ensure()
         result = self.call("ask" if text else "result", sid=sid, marker=marker,
-                           cursor=cursor, text=text, wait=wait)
+                           cursor=cursor, text=text, wait=wait, report_progress=self.report_progress)
         if len(cursor) == 4 and isinstance(cursor[3], dict):
             if "peer" in cursor[3]:
                 result["via"] = "inbox"

@@ -9,6 +9,25 @@ import time
 
 from core import __version__
 from core.errors import LaunchIssue
+from core.progress import progress
+
+
+def unfinished(rows):
+    # A separate reader can see a live desktop turn as interrupted without
+    # a completion timestamp. This alone does not prove delivery.
+    if rows and (rows[0]["status"] == "inProgress" or
+                 rows[0]["status"] == "interrupted" and rows[0].get("completedAt") is None):
+        return rows[0]
+
+
+def user_wait(status):
+    if isinstance(status, dict) and status.get("type") == "active":
+        flags = status.get("activeFlags")
+        if isinstance(flags, list):
+            if "waitingOnApproval" in flags:
+                return "waiting_for_approval"
+            if "waitingOnUserInput" in flags:
+                return "waiting_for_input"
 
 
 def find_reply(row, marker):
@@ -48,6 +67,8 @@ class AppServer:
         self.options = None
         self.observed = {}
         self.ack_only = False
+        self.report_progress = True
+        self.waiting = None
 
     def __enter__(self):
         self.p = subprocess.Popen([self.bin, "app-server", "--stdio"], cwd=Path.home(),
@@ -72,13 +93,17 @@ class AppServer:
                 self.p.wait()
             self.p.stdout.close()
 
-    def rpc(self, method, **params):
+    def rpc(self, method, *, _timeout=10, **params):
         self.seq += 1
         body = json.dumps({"method": method, "params": params, "id": self.seq})
         self.p.stdin.write(body.encode() + b"\n")
-        end = time.monotonic() + 10
+        end = time.monotonic() + _timeout
         while True:
             msg = self.read_event(end)
+            if msg.get("method") == "thread/status/changed" and method == "thread/turns/list":
+                event = msg.get("params")
+                if isinstance(event, dict) and event.get("threadId") == params["threadId"]:
+                    self.waiting = user_wait(event.get("status"))
             if method in ("turn/start", "turn/steer") and msg.get("method") == "turn/completed":
                 self.early_completion = msg
             if msg.get("id") == self.seq and "method" not in msg:
@@ -214,6 +239,29 @@ class AppServer:
         match = find_reply({"id": turn, "items": items, "status": "completed"}, marker)
         return match or {"status": "unknown", "reason": "turn_unavailable"}
 
+    def latest_activity(self, sid, turn):
+        # Summaries omit tool events. Read only the newest item, once on
+        # return, never on every head check. Optional data cannot fail a send.
+        try:
+            page = self.rpc("thread/items/list", threadId=sid, turnId=turn,
+                            limit=1, sortDirection="desc", _timeout=1)
+            entry = page["data"][0]
+            item = entry["item"]
+            if entry["turnId"] != turn or item["type"] == "userMessage":
+                return {}
+            end = entry.get("completedAtMs") or item.get("completedAtMs")
+            start = entry.get("startedAtMs") or item.get("startedAtMs")
+            activity = None
+            if item["type"] in ("commandExecution", "mcpToolCall", "dynamicToolCall",
+                                "collabAgentToolCall", "fileChange"):
+                if item.get("status") == "inProgress" and end is None:
+                    activity = "executing_tool"
+                elif item.get("status") in ("completed", "failed", "declined", "interrupted"):
+                    activity = "tool_finished"
+            return progress(activity, end or start)
+        except (OSError, EOFError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return {}
+
     def exchange(self, sid, marker, cursor, text, wait):
         if isinstance(cursor, dict):
             return self.saved(sid, cursor["turn"], marker)
@@ -229,13 +277,17 @@ class AppServer:
         delay = 0.5
         last = None
         result = {"status": "pending"}
+        self.waiting = None
         while True:
             head = self.turns(sid)["data"]
             key = (head[0]["id"], head[0]["status"]) if head else None
             # Once identified, an in-progress turn only needs the lightweight
             # head lookup. Re-read full items on a transition or partial save.
-            partial = result["status"] == "running" and key and key[1] != "inProgress"
+            active = unfinished(head)
+            partial = result["status"] == "running" and key and not active
             if key and key[0] != cursor and (key != last or partial):
+                if last and last[0] != key[0]:
+                    self.waiting = None
                 last = key
                 page = {}
                 for _ in range(4):
@@ -257,7 +309,14 @@ class AppServer:
                             continue
                     break
             left = deadline - time.monotonic()
+            matched = active and result["status"] == "running" and result["turn"] == active["id"]
             if left <= 0:
+                if self.report_progress and matched:
+                    if self.waiting and active["status"] == "inProgress":
+                        result["activity"] = self.waiting
+                    else:
+                        result.update(self.latest_activity(sid, active["id"]))
                 return result
             time.sleep(min(delay, left))
-            delay = min(delay * 1.6, 2.5)
+            # Keep short calls responsive. Back off only after a verified long turn.
+            delay = min(delay * 1.6, 5 if matched and wait - left >= 20 else 2.5)

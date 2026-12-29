@@ -57,6 +57,8 @@ Older connections pick up the relay on their next normal MCP reconnect. If the r
 
 **Need the reply this turn?** Set `wait=120` for up to 120 seconds. If still pending or queued, call `get_result` with the same `request_id` and `wait=120`. Notifications are off by default.
 
+While `status=running`, a receipt can include `activity` and `last_active_seconds` for the matched turn. A finished tool is one step. Wait for `status=done` for the answer. Missing activity alone does not indicate a stall.
+
 **Working in the background?** Set `notify=true`. On `notification=watching`, finish other work and end your turn. Sleeping or polling keeps the caller busy and delays the notice. If you need the result sooner, use the same `get_result` call. A final read by the caller before dispatch skips the notice. Notifications require caller metadata and may start another model turn.
 
 **Busy sessions.** Independent tasks wait in order and keep their own receipts. To amend a running task, send to the same session with a fresh `request_id` and `follow_up_to` set to the original ID. Read the original result and reuse its callback. Claude may process a late update in the next turn.

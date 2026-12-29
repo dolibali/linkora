@@ -3,6 +3,8 @@ import hashlib
 import json
 import re
 
+from core.progress import progress
+
 
 def require(ok, why):
     if not ok:
@@ -20,6 +22,7 @@ class Reply:
         self.expected = expected
         self.peer_digest = peer_digest
         self.tool_calls = 0
+        self._reset_activity()
         self.draft = draft
         self.failure = None
         self.server_error = False
@@ -34,10 +37,25 @@ class Reply:
         self.final = None
         self.stopped = False
 
+    def _reset_activity(self, timestamp=None):
+        self.open_tools = set()
+        self.last_active = timestamp
+        self.tool_finished = False
+
     def _start(self, prompt):
+        if self.started:
+            self._reset_activity()
         self.started = True
         self.prompt_at = prompt.get("timestamp")
         self.turn_prompt_id = prompt.get("turnPromptId")
+
+    def progress(self):
+        if self.stopped or self.final or self.server_error or self.failure:
+            return {}
+        activity = "tool_finished" if self.tool_finished else None
+        if self.open_tools:
+            activity = "waiting_for_tool"
+        return progress(activity, self.last_active)
 
     def feed(self, j):
         if j.get("isSidechain"):
@@ -67,9 +85,21 @@ class Reply:
                 prompt_id = j.get("turnPromptId")
                 require(isinstance(prompt_id, str) and prompt_id.strip() and prompt_id == self.turn_prompt_id,
                         "interleaved_turn")
+                self._reset_activity(j.get("timestamp"))
                 return
-            if isinstance(c, list) and any(b.get("type") == "tool_result" for b in c):
-                return
+            if isinstance(c, list):
+                has_result = False
+                for b in c:
+                    if b.get("type") != "tool_result":
+                        continue
+                    has_result = True
+                    key = b.get("tool_use_id")
+                    if isinstance(key, str) and key in self.open_tools:
+                        self.open_tools.remove(key)
+                        self.last_active = j.get("timestamp")
+                        self.tool_finished = True
+                if has_result:
+                    return
             if (self.follow and self.stopped and self.final and j.get("turnOrigin") == "peer"
                     and peer_matches(c, self.follow[0])):
                 # A late amendment can land just after stop_hook_summary.
@@ -120,6 +150,7 @@ class Reply:
             return
         self.stopped = False
         if j.get("isApiErrorMessage") or j.get("error") in ("rate_limit", "rate_limit_error"):
+            self._reset_activity()
             self.final = None
             detail = str(j.get("error", "")) + " " + str(c)[:512].lower()
             if any(t in detail for t in ("rate_limit", "usage limit", "hit your limit", "rate limit", "额度用完")):
@@ -130,13 +161,21 @@ class Reply:
             else:
                 self.failure = "claude_api_error"
             return
+        real = msg.get("model") != "<synthetic>"
         if isinstance(c, list):
-            self.tool_calls += sum(b.get("type") == "tool_use" for b in c)
+            for b in c:
+                if b.get("type") == "tool_use":
+                    self.tool_calls += 1
+                    key = b.get("id")
+                    if real and isinstance(key, str) and key:
+                        self.open_tools.add(key)
         mid = msg.get("id")
         if not mid:
             return
-        if msg.get("model") != "<synthetic>":
+        if real:
             self.server_error = False
+            self.last_active = j.get("timestamp")
+            self.tool_finished = False
         blocks = [c] if isinstance(c, str) else [b["text"] for b in c if b.get("type") == "text"]
         self.parts.setdefault(mid, []).extend(blocks)
         self.final = mid if msg.get("stop_reason") == "end_turn" else None

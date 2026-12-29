@@ -3,21 +3,13 @@ import time
 from uuid import uuid4
 
 from core.errors import LaunchIssue
-from ..common.app_server import find_reply
+from ..common.app_server import find_reply, unfinished
 from ..common.steering import queue_hint
 
 
 def available(result):
     return result.get("delivery") == "not_sent" and result.get("reason") in (
         "steer_owner_unavailable", "shared_transport_unavailable")
-
-
-def unfinished(rows):
-    # Another stdio reader reports the desktop's live turn as interrupted,
-    # without a completion timestamp. This alone does not prove delivery.
-    if rows and (rows[0]["status"] == "inProgress" or
-                 rows[0]["status"] == "interrupted" and rows[0].get("completedAt") is None):
-        return rows[0]
 
 
 def queue(client, sid):

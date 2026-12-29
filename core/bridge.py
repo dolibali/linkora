@@ -29,7 +29,7 @@ def background_read(agent, rid, wait, deadline):
                 break
             time.sleep(delay)
         left = max(0, int(deadline - time.time()))
-        data = request(agent, request_id=rid, wait=min(wait, left), limit=1)
+        data = request(agent, request_id=rid, wait=min(wait, left), limit=1, _background=True)
         if (data.get("status") != "unknown"
                 or data.get("reason") not in getattr(ADAPTERS[agent], "transient_read_errors", ())):
             break
@@ -92,7 +92,7 @@ def check_settings(model, effort):
 
 
 def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=2400, offset=0,
-            model=None, effort=None, follow_up_to=None, steerable=None, _dequeue=False):
+            model=None, effort=None, follow_up_to=None, steerable=None, _dequeue=False, _background=False):
     if agent not in ADAPTERS:
         raise ValueError("unsupported_agent")
     if not all(type(n) is int for n in (wait, limit, offset)) or not (
@@ -175,7 +175,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             active = head()
             if can_queue and active and active["state"] == "unknown":
                 # Recover an older ambiguous receipt once, read-only. No replay.
-                prior = request(agent, request_id=active["id"], wait=0, limit=1)
+                prior = request(agent, request_id=active["id"], wait=0, limit=1, _background=True)
                 active = head()
                 if active and active["state"] == "unknown":
                     if prior.get("retryable") is False and prior.get("request_id") == active["id"]:
@@ -189,6 +189,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                     raise ValueError("session_busy_check_pending")
                 return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
         with ADAPTERS[agent]() as a, ExitStack() as stack:
+            a.report_progress = not (_background or _dequeue)
             delivered = False
             bind_message = getattr(a, "message_cursor", None)
             marker, wire = wire_text(request_id, message, plain=bind_message is not None)

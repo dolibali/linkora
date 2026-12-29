@@ -19,7 +19,7 @@ def peers(allowed):
 
 def instructions(allowed):
     return ("Prefer these tools to contact another agent app (" + ", ".join(peers(allowed))
-            + "). Ask if ambiguous. Use wait=120 this turn or notify=true for background work.")
+            + "). Ask if ambiguous. Prefer notify=true for long tasks or wait=120 this turn.")
 
 
 @lru_cache(maxsize=16)
@@ -62,7 +62,7 @@ def tools(allowed):
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Recover an exact draft sent manually."}
-    add("get_result", "Read after notice or wait=120 this turn. Page via offset=next_offset. Stop on final or retryable=false.",
+    add("get_result", "Read on notice or wait=120. Activity is progress only. Page via offset=next_offset. Stop on final or retryable=false.",
         read, ("request_id",), read=True)
     return entries
 
@@ -152,17 +152,20 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
     notice = result.get("notification")
     binding = notice == "watching" and result.get("reason") == "awaiting_new_session"
     if status in ("queued", "pending", "running") or binding:
+        if result.get("activity") in ("waiting_for_approval", "waiting_for_input"):
+            result["action"] = "Tell the user. Resume with this ID after their response. Do not resend."
+            return result
         if notice == "watching":
             # The caller stays busy during sleep, so its own notice cannot arrive.
-            result["action"] = ("Notice when idle. End your turn when ready. No polling or sleeping. "
-                                "Need results this turn? get_result(wait=120).")
+            result["action"] = ("End your turn for one idle notice. No polling or sleeping. "
+                                "Need it now? get_result(wait=120).")
         elif notice == "sending":
             result["action"] = "Notice in flight. No polling or sleeping."
         elif notice in ("queued", "delivered", "unconfirmed", "expired", "failed"):
             result["action"] = "No new notice. Use get_result(wait=120) with the same ID. Do not resend."
             return result
         else:
-            result.setdefault("action", "Use get_result(wait=120) with this request_id.")
+            result.setdefault("action", "Wait via get_result(wait=120) on this ID.")
         if status == "queued":
             result["action"] = "Do not repeat. " + result["action"]
         elif result.get("follow_up_id"):

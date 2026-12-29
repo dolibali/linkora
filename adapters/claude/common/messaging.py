@@ -401,12 +401,13 @@ def watch(path, req, target):
                     if req.get("op") == "notify":
                         return {"status": "unconfirmed"}
                     if reply.started:
-                        return {"status": "running"}
+                        activity = reply.progress() if req.get("report_progress", True) else {}
+                        return {"status": "running", **activity}
                     # A socket write does not prove acceptance. The receiving
                     # app can still hold or decline the request.
                     pending = {"status": "pending", "delivery": "unconfirmed"}
                     if req["wait"]:
-                        pending["action"] = "Check for approval in the target. Read get_result without resending."
+                        pending["action"] = "Use get_result(wait=120) on this ID. Do not resend."
                     return pending
 
 

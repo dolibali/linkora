@@ -373,6 +373,8 @@ def exchange(self, sid, marker, cursor, text, wait):
         if 'pause-send' in text:
             pause('sending')
         return {'status':'pending'}
+    if not wait and (ROOT / "show-progress").exists():
+        return dict(status="running", activity="waiting_for_tool", last_active_seconds=26)
     pause('reading')
     return {'status':'done','text':'好' * 15000}
 
@@ -404,6 +406,15 @@ def stub(cls):
         self.install(2)
 
     def test_both_callers_can_switch_to_an_inline_read_before_going_idle(self):
+        # A detached watcher can still be starting when its caller consumes
+        # the answer. Observe both exits before asserting no notice or cleaning up.
+        self.append("core/completion.py", """
+from core.paths import ROOT
+run_watcher = worker
+def worker(rid):
+    run_watcher(rid)
+    (ROOT / ("finished-" + rid)).touch()
+""")
         self.install_peers()
         tasks = []
         for i, target in enumerate(("claude_manager", "codex")):
@@ -428,6 +439,7 @@ def stub(cls):
             data = json.loads(row["result"]["content"][0]["text"])
             self.assertEqual(data["request_id"], tasks[row["id"]]["request_id"])
             self.assertEqual((data["status"], data["notification"], data["text"]), ("done", "consumed", "好"))
+        self.wait_for(lambda: all((self.root / ("finished-" + task["request_id"])).exists() for task in tasks))
         self.assertEqual((self.root / "events").read_text().splitlines(), ["send", "send"])
 
     def test_interrupted_send_and_read(self):
@@ -465,6 +477,13 @@ def stub(cls):
                 self.assertEqual(receipt["notification"], "watching")
                 parent = receipt["request_id"]
                 self.wait_for((self.root / "reading").exists)
+                (self.root / "show-progress").touch()
+                self.send(6, name="get_result", target=target, meta=opts["meta"], request_id=parent, wait=0)
+                progress = self.result(6)
+                self.assertEqual((progress["status"], progress["notification"], progress["activity"],
+                                  progress["last_active_seconds"]), ("running", "watching", "waiting_for_tool", 26))
+                self.assertIn("No polling", progress["action"])
+                (self.root / "show-progress").unlink()
                 second = f"second{index}"
                 self.send(2, name="send_message", request_id=second, message="queued", **opts)
                 queued = self.result(2)
