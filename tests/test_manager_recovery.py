@@ -116,11 +116,21 @@ class RecoveryTests(unittest.TestCase):
         self.run.assert_called_once_with(["/usr/local/bin/xdg-open", "claude://resume?session="+self.sid],
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True)
 
+    def test_other_busy_or_waiting_sessions_do_not_block_uuid_link(self):
+        rows = [dict(sessionId=str(uuid4()), kind="interactive", pid=pid, status=state)
+                for pid, state in enumerate(("busy", "waiting_for_permission"), 1)]
+        resolve = messaging.resolve
+        self.mock_guest()
+        self.active.side_effect = resolve
+        with patch.object(messaging.sys,"platform","linux"), \
+                patch.object(subprocess,"check_output",return_value=json.dumps(rows)), \
+                patch.object(Path,"read_bytes",side_effect=AssertionError("read another session")):
+            checked = guest.main(dict(op="recovery_check",sid=self.sid))
+            self.assertEqual(guest.main(dict(op="resume_link",sid=self.sid,**checked)), {"opened":"manager_link"})
+        self.run.assert_called_once()
+
     def test_busy_race_and_unsupported_bridge_never_open(self):
         self.mock_guest()
-        self.active.return_value = [dict(sessionId=str(uuid4()),status="busy")]
-        with self.assertRaisesRegex(ValueError,"gui_busy"):
-            guest.main(dict(op="resume_link",sid=self.sid))
         self.active.return_value = [dict(sessionId=self.sid,status="busy")]
         with self.assertRaisesRegex(ValueError,"^busy$"):
             guest.main(dict(op="resume_link",sid=self.sid))
@@ -133,6 +143,19 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest.main(dict(op="resume_link",sid=self.sid+"&prompt=extra"))
         self.run.assert_not_called()
+
+    def test_foreground_viewer_uses_only_the_native_link(self):
+        adapter = ClaudeManager(Mock(launch_idle=None))
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"checked_at":1.0},
+                                         {"opened":"manager_link"}, {"cursor":[1,2,3]}])
+        with patch.object(gui,"run_control",return_value={"viewerPID":7,"counts":[1]}) as guard, \
+                patch.object(gui,"open_history") as click:
+            self.assertEqual(adapter.prepare(self.sid), [1,2,3])
+            guard.assert_called_once()
+            self.assertEqual(guard.call_args.args[0]["operation"], "resumeIdle")
+            click.assert_not_called()
+        self.assertEqual([c.args[0] for c in adapter.call.call_args_list],
+                         ["prepare","recovery_check","resume_link","await_active"])
 
     def test_stale_or_missing_guest_preflight_never_opens(self):
         self.mock_guest()

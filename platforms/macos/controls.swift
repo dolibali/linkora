@@ -63,6 +63,12 @@ struct DesktopIdle: Codable {
         unchanged && current != nil && previous != nil && current == viewer && viewer != previous
     }
 
+    func forResume(viewer: Int32, launch: DesktopIdle?) -> DesktopIdle {
+        // Restore a pre-launch app only if opening the viewer brought it forward.
+        let origin = previous == viewer && launch?.counts == counts ? launch?.previous : previous
+        return DesktopIdle(counts:counts, previous:origin == viewer ? nil : origin, viewerPID:viewer)
+    }
+
     @MainActor static func resume(_ req: Request) async throws -> DesktopIdle {
         let path = try req.applicationPath()
         let workspace = NSWorkspace.shared
@@ -82,25 +88,17 @@ struct DesktopIdle: Codable {
             }
             return saved
         }
-        var snapshot = try await wait()
         let viewers = workspace.runningApplications.filter { $0.executableURL?.path == path }
         guard !viewers.isEmpty else { throw Block("viewer_not_open") }
-        guard viewers.count == 1, let viewer = viewers.first, let front = workspace.frontmostApplication,
-              front.bundleIdentifier != "dev.zoe.claude-manager", snapshot.unchanged,
-              snapshot.previous == front.processIdentifier else { throw Block("gui_busy") }
+        guard viewers.count == 1, let viewer = viewers.first else { throw Block("gui_busy") }
         if AXIsProcessTrusted(),
            let windows = attr(AXUIElementCreateApplication(viewer.processIdentifier), "AXWindows") as? [AXUIElement],
            windows.isEmpty { throw Block("viewer_not_open") }
-        if viewer.isActive || front == viewer {
-            guard let launch = req.idle, launch.unchanged, let pid = launch.previous,
-                  pid != viewer.processIdentifier else { throw Block("gui_busy") }
-            snapshot = launch
-        }
-        snapshot.viewerPID = viewer.processIdentifier
-        return snapshot
+        let snapshot = try await wait(forResume:true)
+        return snapshot.forResume(viewer:viewer.processIdentifier, launch:req.idle)
     }
 
-    @MainActor static func wait() async throws -> DesktopIdle {
+    @MainActor static func wait(forResume: Bool = false) async throws -> DesktopIdle {
         let deadline = ContinuousClock.now + .milliseconds(1400)
         repeat {
             let before = sample()
@@ -115,6 +113,8 @@ struct DesktopIdle: Codable {
             }
             try await Task.sleep(nanoseconds: 100_000_000)
         } while ContinuousClock.now < deadline
+        // A native link can proceed during input. Skip any later focus change.
+        if forResume { return DesktopIdle(counts:sample(), previous:nil) }
         throw Block("gui_busy")
     }
 }

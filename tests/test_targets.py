@@ -245,11 +245,11 @@ class TargetTests(unittest.TestCase):
                 self.assertEqual(adapter.runtime.open_desktop.call_count, int(reason == "viewer_not_open"))
                 self.assertNotIn("resume_link",[c.args[0] for c in adapter.call.call_args_list])
 
-    def test_new_busy_session_after_viewer_open_stops_navigation(self):
+    def test_target_becoming_busy_after_viewer_open_preserves_queue_signal(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True}, {"checked_at":1.0}, {"checked_at":1.0}, ValueError("gui_busy")])
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"checked_at":1.0}, {"checked_at":1.0}, ValueError("busy")])
         with patch.object(gui, "run_control", side_effect=gui.issue("viewer_not_open")) as guard:
-            with self.assertRaisesRegex(desktop.LaunchIssue, "gui_busy"):
+            with self.assertRaisesRegex(ValueError, "^busy$"):
                 adapter.prepare(self.sid)
             guard.assert_called_once()
         adapter.runtime.open_desktop.assert_called_once()

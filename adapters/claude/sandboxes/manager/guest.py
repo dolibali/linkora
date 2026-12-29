@@ -43,12 +43,11 @@ def check_network():
 
 def recover(sid, *, check_only, checked_at=None):
     require(str(UUID(sid)) == sid, "invalid_session")
-    active = messaging.resolve(None, restoring=sid)
-    for row in active:
-        if row["sessionId"] == sid:
-            require(row.get("status") == "idle", "busy")
-            return {"cursor": messaging.checkpoint(messaging.transcript(sid))}
-    require(all(j.get("status") == "idle" for j in active), "gui_busy")
+    # A UUID-only link never operates the current conversation's controls.
+    active = messaging.resolve(sid, restoring=True)
+    if active:
+        require(active[0].get("status") == "idle", "busy")
+        return {"cursor": messaging.checkpoint(messaging.transcript(sid))}
     require(sum(r["id"] == sid for r in messaging.history()) == 1, "session_not_active")
     messaging.transcript(sid)
     opener = "/usr/local/bin/xdg-open"

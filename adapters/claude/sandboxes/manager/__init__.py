@@ -27,8 +27,6 @@ class ClaudeManager(DesktopAdapter):
         except ValueError as exc:
             if str(exc) == "busy":
                 raise
-            if str(exc) == "gui_busy":
-                raise LaunchIssue("desktop_ui", "gui_busy", "Wait for other Claude sessions to finish. No message sent.") from None
             reason = str(exc) if str(exc).isidentifier() else "recovery_unverified"
             raise LaunchIssue("sandbox", reason, "Check the sandbox, proxy and original session. No message sent.") from None
         if "checked_at" not in checked and "cursor" not in checked:
@@ -55,7 +53,7 @@ class ClaudeManager(DesktopAdapter):
             try:
                 found = self.call("resume_link", sid=sid, checked_at=checked["checked_at"])
             finally:
-                if not found or "cursor" not in found:
+                if idle.get("previous") and (not found or "cursor" not in found):
                     run_control(dict(agent=self.target, operation="resumeFocus", idle=idle))
             if found.get("opened") == "manager_link":
                 found = self.call("await_active", sid=sid, wait=12)

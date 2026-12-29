@@ -57,6 +57,13 @@ struct Test {
         precondition(!DesktopIdle.returnFocus(9, 8, 7, unchanged:true))
         precondition(!DesktopIdle.returnFocus(7, 7, 7, unchanged:true))
         precondition(!DesktopIdle.returnFocus(nil, 8, nil, unchanged:true))
+        let foreground = DesktopIdle(counts:[1], previous:7)
+        let prior = DesktopIdle(counts:[1], previous:8)
+        precondition(foreground.forResume(viewer:7, launch:nil).previous == nil)
+        precondition(foreground.forResume(viewer:7, launch:prior).previous == 8)
+        precondition(prior.forResume(viewer:7, launch:nil).previous == 8)
+        precondition(DesktopIdle(counts:[2], previous:7).forResume(viewer:7, launch:prior).previous == nil)
+        precondition(DesktopIdle(counts:[2], previous:nil).forResume(viewer:7, launch:prior).previous == nil)
         precondition(CodexSteer.isSteer("引导") && CodexSteer.isSteer("Steer"))
         precondition(!CodexSteer.isSteer("Send") && !CodexSteer.isSteer("取消"))
         var attempts = 0
