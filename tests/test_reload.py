@@ -44,6 +44,7 @@ class HubTests(unittest.TestCase):
 class ReloadTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp")))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root)))
         for name, data in sources().items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,6 +175,26 @@ Codex.label = __version__ + "/" + str(os.getpid())
         self.assertEqual(json.loads(ready)["protocol"], 1)
         token, data, error = json.loads(response)
         self.assertEqual((token, error, data["agents"][0]["name"]), (4, False, "fixture-1"))
+
+    def test_language_reload_on_one_connection_preserves_inflight_calls(self):
+        config = self.root / ".config/linkora/config.toml"
+        config.parent.mkdir(parents=True)
+        self.send(1, "tools/list")
+        original = self.receive()["result"]["tools"]
+        self.send(2, name="list_models", target="claude_manager")
+        self.wait_for(lambda: (self.root / "waiting").exists())
+        config.write_text('discussion_language = "en"')
+        self.send(3, "tools/list")
+        self.assertEqual(self.receive()["method"], "notifications/tools/list_changed")
+        updated = self.receive()["result"]["tools"]
+        self.assertEqual([t["name"] for t in updated if "Write the task in English." in str(t)],
+                         ["create_session", "send_message"])
+        config.unlink()
+        self.send(4, "tools/list")
+        self.assertEqual(self.receive()["method"], "notifications/tools/list_changed")
+        self.assertEqual(self.receive()["result"]["tools"], original)
+        (self.root / "release").touch()
+        self.assertEqual(self.result(2)["revision"], "fixture-1")
 
     def test_inflight_result_and_schema_change_share_the_original_connection(self):
         self.send(1, "tools/list")

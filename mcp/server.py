@@ -80,10 +80,12 @@ class Engine:
         if observed == self.stamp or index.exists():
             return
         try:
-            files = runtime.sources()
+            code, config = observed
+            previous_code, previous_config = self.stamp
+            files = self.files if code == previous_code else runtime.sources()
             if runtime.revision() != observed or index.exists():
                 return
-            if files != self.files:
+            if files != self.files or config != previous_config:
                 candidate = Worker(files, allowed)
                 if self.current:
                     self.current.close()

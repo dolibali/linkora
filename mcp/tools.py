@@ -2,6 +2,7 @@
 from functools import lru_cache
 
 from adapters.registry import ADAPTERS, TARGETS, tagged
+from core import language
 from core.errors import LaunchIssue
 
 STR = {"type": "string"}
@@ -47,6 +48,9 @@ def tools(allowed):
     add("list_sessions", "Find sessions by title or UUID.", opts)
     send = {**SEND, "notify": {**BOOL, "default": False, "description":
             "One notice when idle. End your turn. Default wait=0."}}
+    if code := language.current():
+        hint = f" Write the task in {language.LANGUAGES[code][0]}."
+        send["message"] = {**STR, "description": SEND["message"]["description"] + hint}
     owner = {"steerable": {**BOOL, "description":
              "Use App Server for idle threads. Enables steering, no interactive approvals."}} if "codex" in names else {}
     follow = {**RID, "description": "Original request_id. Shares result/notice. Fresh ID, omit settings and notify."}

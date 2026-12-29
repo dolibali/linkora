@@ -111,6 +111,24 @@ class GUITests(unittest.TestCase):
         self.draft.assert_called_once()
         self.assertEqual(store.pending("claude_manager"), [])
 
+    def test_language_matches_composer_and_receipt_across_preference_changes(self):
+        with patch("core.language.current", return_value="ja"):
+            self.assertEqual(self.create()["sid"], self.new)
+        text = "test\n\n日本語で返信してください。"
+        self.assertEqual(self.draft.call_args.args[0], text)
+        self.assertEqual(self.controls.call_args.kwargs["draft"], text)
+        self.assertEqual(self.attach.call_args.args[0]["digest"], transcript.draft_digests(text))
+        self.assertTrue(self.create()["replayed"])
+        self.assertEqual(self.result()["text"], "OK")
+        self.controls.assert_called_once()
+
+    def test_language_overflow_stops_before_workspace_or_ui(self):
+        with patch("core.language.current", return_value="en"), patch("core.session.workspace") as workspace:
+            result = self.create(message="a" * 8192)
+        self.assertEqual((result["delivery"], result["reason"]), ("not_sent", "invalid_message_max_8192_bytes"))
+        workspace.assert_not_called()
+        self.draft.assert_not_called()
+
     def test_wait_returns_answer_in_one_call(self):
         self.read.side_effect = lambda *a: {"status": "done", "text": "OK"}
         data = self.create(wait=2, limit=1)

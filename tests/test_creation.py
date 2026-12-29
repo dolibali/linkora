@@ -110,6 +110,22 @@ class NewSessionTests(unittest.TestCase):
         self.assertEqual((result["notification"], result["text"]), ("delivered", "done"))
         self.assertEqual(sum(c.args[0] == "turn/start" for c in self.rpc.call_args_list), 1)
 
+    def test_detached_language_snapshot_and_replay(self):
+        import io
+        from core import completion
+        origin = "claude_manager:" + str(uuid4())
+        with patch.object(completion, "launch") as launch, patch("core.language.current", return_value="fr"):
+            proc = launch.return_value
+            proc.stdout = io.StringIO('{"status":"pending"}\n')
+            completion.start_detached("codex", origin, dict(self.args, wait=2))
+            payload = "".join(call.args[0] for call in proc.stdin.write.call_args_list)
+        with patch("sys.stdin", io.StringIO(payload)), patch("sys.stdout", io.StringIO()) as out:
+            completion.start_worker()
+        self.assertTrue(self.prompt.endswith("private-prompt\n\nRépondez en français."))
+        self.assertEqual(json.loads(out.getvalue())["text"], "done")
+        self.assertTrue(invoke("codex", "create_session", self.args)["replayed"])
+        self.assertEqual(sum(c.args[0] == "turn/start" for c in self.rpc.call_args_list), 1)
+
     def test_inline_first_turn_no_redundant_callback(self):
         import io
         from core import completion

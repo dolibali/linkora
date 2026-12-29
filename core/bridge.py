@@ -9,6 +9,7 @@ import time
 from uuid import UUID
 
 from adapters.registry import ADAPTERS, TARGETS, ledger
+from core import language
 from core.store import QUEUE_TTL, database, notification, reserve
 from core.errors import LaunchIssue
 
@@ -129,6 +130,14 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
         can_queue = "queue" in getattr(ADAPTERS[agent], "capabilities", ())
         from core.outbox import enqueue, wait_for_slot
         old = db.execute("SELECT * FROM tickets WHERE id=?", (request_id,)).fetchone()
+        # Match retries against the caller's original text. A queued task keeps
+        # its language even if the worker loads a different preference later.
+        outgoing = None
+        if message is not None:
+            code = language.saved(old) if old else language.current()
+            digest = language.tagged(digest, code)
+            if not old or _dequeue:
+                outgoing = language.prompt(message, code)
         if old and old["state"] == "queued" and old["agent"] == ledger(agent):
             old, remaining = wait_for_slot(db, old, wait if message is None else 0)
             if message is None:
@@ -163,7 +172,6 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 return {"request_id": request_id, "status": old["state"], **notification(db, request_id),
                         **({"replayed": True} if replay else {})}
             sid = old["sid"]
-            message = None  # idempotent retry: read only
         elif message is None:
             raise ValueError("unknown_request")
         elif not _dequeue:
@@ -192,7 +200,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             a.report_progress = not (_background or _dequeue)
             delivered = False
             bind_message = getattr(a, "message_cursor", None)
-            marker, wire = wire_text(request_id, message, plain=bind_message is not None)
+            marker, wire = wire_text(request_id, outgoing, plain=bind_message is not None)
             if old:
                 cursor = json.loads(old["cursor"])
                 if (old["state"] == "failed" and isinstance(cursor, list) and len(cursor) == 4
@@ -217,6 +225,8 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 if settings:
                     via = a.configure(stack, sid, cursor, model, effort)
                 if bind_message is not None:
+                    if outgoing != message:
+                        body_digest = hashlib.sha256(outgoing.encode()).hexdigest()
                     cursor = bind_message(cursor, body_digest)
                 if hasattr(a, "select_owner"):
                     a.select_owner(db, sid, steerable)

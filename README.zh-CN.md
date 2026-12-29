@@ -34,6 +34,16 @@ Claude 仅支持本地 Code 会话。当前以 macOS 为宿主，Linux 仅用于
 
 如果同时装了两种 Claude，使用 `./linkora setup claude_manager` 或 `./linkora setup claude_desktop` 指定目标。Manager 只有一个账号时自动识别。多个账号时，先设置 `LINKORA_MANAGER_ACCOUNT` 为唯一账号名或 ID。移动项目或 Python 后，需要同步更新两端注册路径。
 
+## Agent 讨论语言（可选）
+
+默认不加语言提示。想让两端 Agent 用英语讨论，在运行 Linkora 的 Mac 上新建或编辑 `~/.config/linkora/config.toml`，在文件顶层写入
+
+```toml
+discussion_language = "en"
+```
+
+简体中文用 `zh-CN`，繁体中文用 `zh-TW`。删除这一项即可恢复默认。两端共用这个设置，无需给工具传新参数。Linkora 只提示模型使用指定语言，不额外调用翻译服务，也不改写结果和回调通知。详见[支持的语言与生效范围](docs/guide.zh-CN.md#讨论语言)。
+
 ## 更新
 
 从 0.9.0 起，在注册时使用的目录执行 `git pull --ff-only`。下次查询工具列表或调用工具时，Linkora 会检查本地更新。新版通过启动检查后接收新请求，正在执行的调用、排队消息和回调继续使用原版本。Linkora 不会自行联网下载更新。

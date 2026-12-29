@@ -7,6 +7,7 @@ import re
 from uuid import UUID
 
 from adapters.registry import ADAPTERS, TARGETS, ledger
+from core import language
 from core.errors import LaunchIssue
 from core.bridge import bind_new, check_settings, wire_text
 from core.store import database, notification
@@ -52,7 +53,7 @@ def complete(rid, sid, turn, status, *, finished=None):
 
 
 def create_session(agent, *, request_id, message, cwd=None, worktree=False, base_branch=None,
-          model=None, effort=None, finished=None):
+                   model=None, effort=None, finished=None, _language=None):
     cls = ADAPTERS[agent]
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,48}", request_id):
         raise ValueError("invalid_request_id")
@@ -61,23 +62,25 @@ def create_session(agent, *, request_id, message, cwd=None, worktree=False, base
     if TARGETS[agent].requires_cwd and not cwd:
         raise ValueError("valid_absolute_cwd_required")
     check_settings(model, effort)
-    marker, text = wire_text(request_id, message, plain=getattr(cls, "plain_first_turn", False))
-    if cls.wire_limit is not None and len(text.encode()) > cls.wire_limit:
-        raise ValueError("message_with_marker_too_long")
+    code = language.current() if _language is None else _language
     digest = cls.start_prefix + hashlib.sha256(json.dumps(
         [message, cwd, worktree, base_branch, model, effort]).encode()).hexdigest()
     meta = {"request_id": request_id}
     with closing(database()) as db:
         cur = db.execute("INSERT INTO tickets(id,agent,digest,state) VALUES(?,?,?,'starting') "
-                         "ON CONFLICT(id) DO NOTHING", (request_id, ledger(agent), digest))
+                         "ON CONFLICT(id) DO NOTHING", (request_id, ledger(agent), language.tagged(digest, code)))
         if not cur.rowcount:
             old = db.execute("SELECT * FROM tickets WHERE id=?", (request_id,)).fetchone()
-            if old["agent"] != ledger(agent) or old["digest"] != digest:
+            if old["agent"] != ledger(agent) or old["digest"] != language.tagged(digest, language.saved(old)):
                 raise ValueError("request_conflict")
             return {**meta, "sid": old["sid"], "status": old["state"], "replayed": True,
                     "action": "Use get_result. No new send.", **notification(db, request_id)}
         ticket = FirstTurn(db, agent, request_id, finished)
         try:
+            marker, text = wire_text(request_id, language.prompt(message, code),
+                                     plain=getattr(cls, "plain_first_turn", False))
+            if cls.wire_limit is not None and len(text.encode()) > cls.wire_limit:
+                raise ValueError("message_with_marker_too_long")
             with ExitStack() as stack:
                 if not cls.slots.acquire(blocking=False):
                     raise ValueError("new_threads_busy")

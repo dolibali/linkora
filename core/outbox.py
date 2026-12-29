@@ -1,11 +1,13 @@
 """Bounded per-session FIFO. Only the one-shot worker holds the waiting prompt."""
 from contextlib import closing
+import hashlib
 import json
 import re
 import sqlite3
 import time
 
 from adapters.registry import ADAPTERS, ledger
+from core import language
 from core.errors import LaunchIssue
 from core.store import database, notification, QUEUE_TTL as TTL
 
@@ -168,6 +170,8 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
         original = db.execute("SELECT * FROM tickets WHERE id=?", (parent,)).fetchone()
     if not direct and original["state"] not in ("pending", "running"):
         raise ValueError("turn_not_active")
+    code = language.current() if direct else language.saved(original)
+    message = language.prompt(message, code)
     receipt = {"request_id": rid} if direct else {"request_id": parent, "follow_up_id": rid}
     receipt.update(status="unknown", delivery="unconfirmed")
     try:
@@ -183,6 +187,8 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
     updated = None
     try:
         if hasattr(adapter, "with_follow_up"):
+            if code:
+                digest = hashlib.sha256(message.encode()).hexdigest()
             candidate = json.dumps(adapter.with_follow_up(cursor, digest))
             if not db.execute("UPDATE tickets SET cursor=? WHERE id=? AND cursor=? AND state IN ('running','pending')",
                               (candidate, parent, original["cursor"])).rowcount:

@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+from core.language import CONFIG
+
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".state" / "runtime"
 GIT = ROOT / ".git"
@@ -26,7 +28,11 @@ def revision():
             return stat.st_ino, stat.st_mtime_ns, stat.st_size
         except FileNotFoundError:
             return None
-    return stamp(ROOT / "core/__init__.py"), stamp(GIT / "logs/HEAD")
+    try:
+        config = stamp(CONFIG)
+    except OSError:
+        config = None
+    return (stamp(ROOT / "core/__init__.py"), stamp(GIT / "logs/HEAD")), config
 
 
 def sources():

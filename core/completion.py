@@ -10,6 +10,7 @@ import time
 from uuid import UUID
 
 from adapters.registry import ADAPTERS, from_ledger, ledger, resolve_caller, worker_env
+from core import language
 from core.paths import CODE, LEASE
 from core.store import database
 from core.bridge import background_read, request
@@ -45,7 +46,7 @@ def start_detached(agent, origin, opts):
     try:
         with proc.stdout:
             with proc.stdin:
-                json.dump([agent, origin, opts], proc.stdin)
+                json.dump([agent, origin, {**opts, "_language": language.current()}], proc.stdin)
             return json.loads(proc.stdout.readline())
     except (ValueError, OSError):
         return {"request_id": opts["request_id"], "status": "unknown",

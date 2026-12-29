@@ -34,6 +34,20 @@ Only local Code sessions are supported on the Claude side. Linux support is limi
 
 If both Claude variants are installed, run `./linkora setup claude_manager` or `./linkora setup claude_desktop`. For multiple Manager accounts, set `LINKORA_MANAGER_ACCOUNT` to a unique account name or ID before setup. The generated commands pin the selected ID. Moving the project or Python requires updating the registered paths.
 
+## Optional discussion language
+
+By default Linkora adds no language instructions. To use English between agents in both directions, create or edit `~/.config/linkora/config.toml` on the Mac running Linkora. Add this top-level setting.
+
+```toml
+discussion_language = "en"
+```
+
+Supported codes are `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es`, `pt`, `it` and `ru`. Remove the setting to turn it off. Missing, invalid or unsupported values leave the default in place.
+
+The two sending tools ask the sender to write the task in that language. Linkora appends a short request such as “Reply in English.” to the task. It makes no translation calls and leaves results and completion notices unchanged. The hint counts toward the 8,192-byte message limit. Queued tasks and follow-ups by request ID keep the original preference.
+
+Changes apply on the next tool listing or call. Refresh the tool list or reconnect MCP if the client caches descriptions. A service started before 0.13.0 needs one normal reconnect of all clients to detect later config edits.
+
 ## Updating
 
 From 0.9.0 onward, run `git pull --ff-only` in the registered checkout. The next tool listing or call checks the local revision. New calls use the validated update while active calls, queued messages and callbacks finish on their original code. Linkora never fetches updates itself.
