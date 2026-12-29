@@ -136,60 +136,58 @@ class TargetTests(unittest.TestCase):
             self.assertEqual(len(invoke("claude_manager","list_sessions",dict(query="target"))["pending"]), 2)
 
     def test_only_recovered_uuid_reaches_inbox(self):
-        adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive": True},{"name":"test"},{"cursor":[1,2,3]},
-                                         {"status":"done","text":"OK"},{"status":"done","text":"OK"}])
-        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), patch.object(gui,"open_history") as click:
+        adapter = ClaudeManager(Mock(launch_idle=None))
+        adapter.call = Mock(side_effect=[{"inactive": True}, {"checked_at":1.0}, {"opened":"manager_link"},
+                                         {"cursor":[1,2,3]}, {"status":"done","text":"OK"}, {"status":"done","text":"OK"}])
+        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), patch.object(gui, "run_control") as ui, \
+                patch.object(gui, "open_history") as click:
             args = dict(sid=self.sid,message="one",request_id="resume01")
             self.assertEqual(bridge.request("claude_manager",**args)["text"],"OK")
-            bridge.request("claude_manager",**args)
-            click.assert_called_once_with("test",group=None,agent="claude_manager")
+            self.assertTrue(bridge.request("claude_manager",**args)["replayed"])
+            click.assert_not_called()
+            self.assertEqual([c.args[0]["operation"] for c in ui.call_args_list], ["resumeIdle","resumeFocus"])
         calls = adapter.call.call_args_list
-        self.assertEqual(calls[3].kwargs["text"], "one")
-        self.assertEqual(calls[3].kwargs["cursor"][:3], [1,2,3])
-        self.assertEqual([c.args[0] for c in calls],["prepare","restore_target","await_active","ask","result"])
+        self.assertEqual(calls[4].kwargs["text"], "one")
+        self.assertEqual(calls[4].kwargs["cursor"][:3], [1,2,3])
+        self.assertEqual([c.args[0] for c in calls],["prepare","recovery_check","resume_link","await_active","ask","result"])
         self.assertTrue(all(c.kwargs["sid"] == self.sid for c in calls))
+        self.assertTrue(all("text" not in c.kwargs for c in calls[:4]))
 
     def test_unconfirmed_recovery_stops_before_message(self):
-        adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True},{"name":"test"},{"inactive":True}])
-        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), patch.object(gui,"open_history"):
-            with self.assertRaisesRegex(desktop.LaunchIssue,"restore_unconfirmed") as err:
-                bridge.request("claude_manager",sid=self.sid,message="never submit")
-            self.assertEqual(err.exception.result()["delivery"],"not_sent")
-            self.assertFalse(store.pending("claude_manager"))
-            self.assertEqual(adapter.call.call_count,3)
+        for last in ({"inactive":True}, gui.issue("manager_timeout"), RuntimeError("link_lost")):
+            adapter = ClaudeManager(Mock())
+            adapter.call = Mock(side_effect=[{"inactive":True},{"checked_at":1.0},{"opened":"manager_link"},last])
+            with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), patch.object(gui,"run_control"), \
+                    patch.object(gui, "open_history") as click:
+                with self.assertRaisesRegex(desktop.LaunchIssue,"restore_unconfirmed") as err:
+                    bridge.request("claude_manager",sid=self.sid,message="never submit")
+                self.assertEqual(err.exception.result()["delivery"],"not_sent")
+                self.assertFalse(store.pending("claude_manager"))
+                self.assertEqual(adapter.call.call_count,4)
+                click.assert_not_called()
 
-    def test_inactive_screen_denial_then_same_id_on_reactivated_session(self):
+    def test_inactive_network_denial_then_same_id_on_reactivated_session(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"old"}, {"cursor":[1,2,3]},
+        adapter.call = Mock(side_effect=[{"inactive":True}, ValueError("network_unverified"), {"cursor":[1,2,3]},
                                          {"status":"done","text":"OK"}, {"status":"done","text":"OK"}])
         args = dict(sid=self.sid, message="Check the change.", request_id="resume02")
-        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), \
-                patch.object(gui, "installation"), patch.object(gui, "helper", return_value="helper"), \
-                patch.object(gui.subprocess, "run") as ui:
-            gui.installation.return_value.path = "/Applications/Example.app"
-            ui.return_value.stdout = '{"status":"blocked","reason":"screen_access_required"}'
-            with self.assertRaisesRegex(desktop.LaunchIssue, "screen_access_required") as err:
+        with patch.dict(bridge.ADAPTERS, {"claude_manager":lambda:adapter}), patch.object(gui,"run_control") as ui:
+            with self.assertRaisesRegex(desktop.LaunchIssue, "network_unverified") as err:
                 invoke("claude_manager", "send_message", args)
-            blocked = err.exception.result()
-            self.assertEqual(blocked["delivery"], "not_sent")
-            self.assertIn("same sid and request_id", blocked["action"])
+            self.assertEqual(err.exception.result()["delivery"], "not_sent")
             self.assertFalse(store.pending("claude_manager"))
             self.assertEqual(invoke("claude_manager", "send_message", args)["text"], "OK")
             self.assertTrue(invoke("claude_manager", "send_message", args)["replayed"])
-            ui.assert_called_once()
-            self.assertEqual(json.loads(ui.call_args.kwargs["input"])["operation"], "restore")
+            ui.assert_not_called()
         self.assertEqual([c.args[0] for c in adapter.call.call_args_list],
-                         ["prepare","restore_target","prepare","ask","result"])
+                         ["prepare","recovery_check","prepare","ask","result"])
 
-    def test_official_open_and_identity_confirmation_skip_gui(self):
+    def test_reactivated_while_checking_skips_link(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True},{"opened":"desktop_cli"},{"cursor":[4,5,6]}])
-        with patch.object(gui,"open_history") as click:
+        adapter.call = Mock(side_effect=[{"inactive":True},{"cursor":[4,5,6]}])
+        with patch.object(gui,"run_control") as ui:
             self.assertEqual(adapter.prepare(self.sid), [4,5,6])
-            click.assert_not_called()
-        self.assertEqual(adapter.call.call_args.kwargs["sid"],self.sid)
+            ui.assert_not_called()
 
     def test_headless_guest_and_native_cli(self):
         with patch.object(guest.subprocess,"run") as run, patch.object(guest.sys, "platform", "linux"):
@@ -213,10 +211,12 @@ class TargetTests(unittest.TestCase):
             self.assertEqual(guest.restore_target(self.sid), {"opened":"desktop_cli"})
             resume.assert_called_once_with(self.sid)
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True},{"opened":"desktop_cli"},{"inactive":True}])
-        with patch.object(gui,"open_history") as click, self.assertRaisesRegex(desktop.LaunchIssue,"restore_unconfirmed"):
+        adapter.call = Mock(side_effect=[{"inactive":True},{"checked_at":1.0},gui.issue("manager_timeout")])
+        with patch.object(gui, "run_control"), patch.object(gui,"open_history") as click, \
+                self.assertRaisesRegex(desktop.LaunchIssue,"restore_unconfirmed"):
             adapter.prepare(self.sid)
         click.assert_not_called()
+        self.assertEqual(adapter.call.call_count, 3)
 
     def test_active_session_skips_restore_and_gui(self):
         adapter = ClaudeManager(Mock())
@@ -228,39 +228,38 @@ class TargetTests(unittest.TestCase):
 
     def test_guest_survived_viewer_reopens_once_and_rechecks_exact_session(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"test"}, {"cursor":[4,5,6]}])
-        with patch.object(gui, "open_history", side_effect=gui.issue("viewer_not_open")) as click:
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"checked_at":1.0}, {"checked_at":1.0}, {"cursor":[4,5,6]}])
+        with patch.object(gui, "run_control", side_effect=gui.issue("viewer_not_open")) as guard:
             self.assertEqual(adapter.prepare(self.sid), [4,5,6])
-            click.assert_called_once()
+            guard.assert_called_once()
         adapter.runtime.open_desktop.assert_called_once()
-        self.assertEqual([c.args[0] for c in adapter.call.call_args_list],
-                         ["prepare","restore_target","restore_target"])
         self.assertTrue(all(c.kwargs["sid"] == self.sid for c in adapter.call.call_args_list))
 
     def test_missing_viewer_does_not_repeat_launch_or_retry_ambiguous_windows(self):
-        for reason in ("viewer_not_open", "target_not_visible", "window_changed", "screen_access_required"):
-            with self.subTest(reason=reason), patch.object(gui, "open_history", side_effect=gui.issue(reason)):
+        for reason in ("viewer_not_open", "gui_busy", "window_changed", "screen_access_required"):
+            with self.subTest(reason=reason), patch.object(gui, "run_control", side_effect=gui.issue(reason)):
                 adapter = ClaudeManager(Mock())
-                adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"test"}, {"name":"test"}])
+                adapter.call = Mock(side_effect=[{"inactive":True}, {"checked_at":1.0}, {"checked_at":1.0}, {"checked_at":1.0}])
                 with self.assertRaisesRegex(desktop.LaunchIssue, reason):
                     adapter.prepare(self.sid)
                 self.assertEqual(adapter.runtime.open_desktop.call_count, int(reason == "viewer_not_open"))
+                self.assertNotIn("resume_link",[c.args[0] for c in adapter.call.call_args_list])
 
     def test_new_busy_session_after_viewer_open_stops_navigation(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"inactive":True}, {"name":"test"}, ValueError("gui_busy")])
-        with patch.object(gui, "open_history", side_effect=gui.issue("viewer_not_open")) as click:
+        adapter.call = Mock(side_effect=[{"inactive":True}, {"checked_at":1.0}, {"checked_at":1.0}, ValueError("gui_busy")])
+        with patch.object(gui, "run_control", side_effect=gui.issue("viewer_not_open")) as guard:
             with self.assertRaisesRegex(desktop.LaunchIssue, "gui_busy"):
                 adapter.prepare(self.sid)
-            click.assert_called_once()
+            guard.assert_called_once()
         adapter.runtime.open_desktop.assert_called_once()
 
     def test_cold_start_never_requests_a_second_viewer(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"desktop_offline":True}, {"desktop_offline":True},
-                                         {"inactive":True}, {"name":"test"}])
+        adapter.call = Mock(side_effect=[{"desktop_offline":True}, {"desktop_offline":True}, {"checked_at":1.0},
+                                         {"inactive":True}, {"checked_at":1.0}])
         with patch("time.sleep"), patch("time.monotonic", side_effect=[0,1,16]), \
-                patch.object(gui, "open_history", side_effect=gui.issue("viewer_not_open")):
+                patch.object(gui, "run_control", side_effect=gui.issue("viewer_not_open")):
             with self.assertRaisesRegex(desktop.LaunchIssue, "viewer_not_open"):
                 adapter.prepare(self.sid)
         adapter.runtime.open_desktop.assert_called_once()

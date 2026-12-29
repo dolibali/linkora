@@ -123,7 +123,7 @@ exit 7
 
     def test_cold_ui_launch_only_once_for_an_inactive_guest(self):
         adapter = ClaudeManager(Mock())
-        adapter.call = Mock(side_effect=[{"desktop_offline": True}, {"desktop_offline": True},
+        adapter.call = Mock(side_effect=[{"desktop_offline": True}, {"desktop_offline": True}, {"checked_at":1.0},
                                          {"inactive": True}, {"cursor": [1, 2, 3]}])
         with patch("time.sleep"):
             self.assertEqual(adapter.prepare(self.sid), [1, 2, 3])

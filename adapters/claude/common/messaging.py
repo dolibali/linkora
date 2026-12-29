@@ -48,7 +48,7 @@ def local_sessions(sid):
             continue
 
 
-def resolve(sid):
+def resolve(sid, *, restoring=None):
     if sys.platform == "darwin":
         return list(local_sessions(sid))
     rows = json.loads(subprocess.check_output(["claude", "agents", "--json"], timeout=6))
@@ -66,6 +66,12 @@ def resolve(sid):
             j.get(k) == row.get(k) for k in ("sessionId", "pid", "cwd", "kind")
         ):
             found.append(j)
+    if restoring:
+        # A CLI/background owner or a registration in flight must not be
+        # mistaken for an inactive Desktop conversation.
+        holders = [r for r in rows if r.get("sessionId") == restoring]
+        require(len(holders) <= 1 and len(holders) == sum(j["sessionId"] == restoring for j in found),
+                "session_in_use")
     return found
 
 
@@ -495,11 +501,13 @@ def main(req):
     if op == "restore_target":
         return restore_target(sid)
     if op == "await_active":
-        deadline = time.monotonic() + min(req["wait"], 8)
+        deadline = time.monotonic() + min(req["wait"], 12)
         delay = 0.25
         while True:
-            rows = resolve(sid)
-            if len(rows) == 1 and rows[0].get("sessionId") == sid and rows[0].get("status") == "idle":
+            rows = resolve(sid, restoring=sid)
+            if (len(rows) == 1 and rows[0].get("sessionId") == sid and rows[0].get("status") == "idle"
+                    and (sys.platform == "darwin" or
+                         (rows[0].get("peerProtocol") == 1 and rows[0].get("messagingSocketPath")))):
                 return {"cursor": checkpoint(transcript(sid))}
             if time.monotonic() >= deadline:
                 return {"inactive": True}

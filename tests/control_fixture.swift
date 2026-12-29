@@ -52,6 +52,11 @@ final class HistoryFixture: HistoryNavigator {
 @main
 struct Test {
     @MainActor static func main() async throws {
+        precondition(DesktopIdle.returnFocus(7, 8, 7, unchanged:true))
+        precondition(!DesktopIdle.returnFocus(7, 8, 7, unchanged:false))
+        precondition(!DesktopIdle.returnFocus(9, 8, 7, unchanged:true))
+        precondition(!DesktopIdle.returnFocus(7, 7, 7, unchanged:true))
+        precondition(!DesktopIdle.returnFocus(nil, 8, nil, unchanged:true))
         precondition(CodexSteer.isSteer("引导") && CodexSteer.isSteer("Steer"))
         precondition(!CodexSteer.isSteer("Send") && !CodexSteer.isSteer("取消"))
         var attempts = 0

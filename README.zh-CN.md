@@ -60,6 +60,7 @@ discussion_language = "en"
 
 - **查找目标**　`list_agents`、`list_models` 和 `list_sessions` 分别查询可用应用、模型和会话。
 - **交办任务**　`create_session` 新建后直接发送，`send_message` 复用已有会话。新建 Codex 会话需要绝对工作目录，按需选择模型、推理强度、worktree 和起始分支。
+- **恢复历史会话**　Claude Manager 中已激活的会话沿用原设置时直接走后台。恢复未激活的会话前，Linkora 先检查沙箱、代理和沙箱内的 TLS 连接，再通过原生链接打开原会话。恢复过程无需录屏。Claude 可能短暂前置并选中目标聊天。无法核实原会话时停止投递。[查看恢复条件](docs/guide.zh-CN.md#历史会话)。
 - **插话和排队**　独立任务遇忙按顺序等待。要补充正在执行的任务，沿用同一会话，给本次消息一个新请求号，并用 `follow_up_to` 指向原请求。共享原结果和回调。Codex 可按完整会话 ID 查询 `follow_up_to`。优先通过原连接或共享 App Server 插话。连接不可用时，尝试入队一次，再通过 macOS 辅助功能操作唯一匹配的「引导」按钮。不会切换窗口或移动鼠标。若返回 `delivery=native_queue`，消息仍在排队，请勿重发。Claude 可能在下一轮处理较晚到达的补充。详见[使用指南](docs/guide.zh-CN.md)。
 - **本轮需要结果**　默认不回调。发送时传 `wait=120`，最多等待 120 秒。仍在执行或排队时，沿用原请求号调用 `get_result(wait=120)`。
 - **查看进度**　`running` 可能附带最近的活动 `activity` 和距上次活动的秒数 `last_active_seconds`。工具执行完只代表一步结束，等 `done` 再取最终答复。缺少进度信息不能说明任务卡住了。

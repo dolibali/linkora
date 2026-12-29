@@ -35,6 +35,8 @@ def problem(stage, detail):
 class ManagerRuntime:
     account = None
     key = None
+    launch_idle = None
+    _binding = None
 
     @property
     def app(self):
@@ -63,7 +65,7 @@ class ManagerRuntime:
             raise problem(stage, res.stderr or res.stdout)
         return res.stdout
 
-    def select(self):
+    def select(self, *, recovery=False):
         manager_account.set(None)
         raw = self.run("account", ["list", "--json"])
         try:
@@ -75,7 +77,7 @@ class ManagerRuntime:
                 kind = status["state"]["kind"]
                 if not all(isinstance(v, str) and v.strip() and v.isprintable() for v in (label, key, kind)):
                     raise ValueError()
-                rows.append((key, label, kind, status.get("lastError")))
+                rows.append((key, label, kind, status.get("lastError"), instance, status))
         except (TypeError, KeyError, ValueError):
             raise LaunchIssue("account", "manager_status_invalid", MANUAL) from None
         wanted = os.getenv("LINKORA_MANAGER_ACCOUNT")
@@ -87,7 +89,21 @@ class ManagerRuntime:
             matches = rows
         if len(matches) != 1 or matches[0][0].startswith("-"):
             raise LaunchIssue("account", "account_not_unique_or_missing", SELECT)
-        self.key, self.account, kind, error = matches[0]
+        self.key, self.account, kind, error, instance, status = matches[0]
+        if recovery or self._binding is not None:
+            setup = status.get("setup")
+            if (kind != "running" or not isinstance(setup, dict) or setup.get("kind") != "done"
+                    or error or status.get("pendingRestart") is not False):
+                raise LaunchIssue("sandbox", "sandbox_not_ready", MANUAL)
+            if status.get("proxyHealth") != "healthy" or not instance.get("proxyId"):
+                raise LaunchIssue("sandbox", "manager_proxy_unhealthy",
+                                  "Wait for the assigned proxy to be healthy. No message sent.")
+            # Never expose the login or route in errors, receipts or MCP output.
+            binding = (key, instance["proxyId"], status.get("since"), status.get("signedInAs"),
+                       instance.get("updatedAt"))
+            if not all(isinstance(x, str) and x.strip() for x in binding) or self._binding not in (None, binding):
+                raise LaunchIssue("sandbox", "recovery_account_unconfirmed", MANUAL)
+            self._binding = binding
         # Bind this operation (including child receipt workers) to a stable instance.
         manager_account.set((self.key, self.account))
         return kind, error, sum(r[2] != "stopped" for r in rows)
@@ -132,9 +148,9 @@ class ManagerRuntime:
             if kind != "running":
                 raise LaunchIssue("sandbox", "sandbox_not_ready", MANUAL)
 
-    def unique_account(self):
+    def unique_account(self, *, recovery=False):
         # The macOS desktop helper title alone cannot disambiguate two sandboxes.
-        kind, _, active = self.select()
+        kind, _, active = self.select(recovery=recovery)
         if kind != "running" or active != 1:
             raise LaunchIssue("desktop_ui", "ambiguous_manager_account", MANUAL)
 
@@ -147,7 +163,7 @@ class ManagerRuntime:
     def open_desktop(self):
         from adapters.gui import wait_for_idle
         self.unique_account()
-        wait_for_idle()
+        self.launch_idle = wait_for_idle()
         self.start_manager()
         script = Path(__file__).with_name("desktop.js")
         try:

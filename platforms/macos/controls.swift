@@ -48,6 +48,7 @@ struct DesktopIdle: Codable {
     let counts: [UInt32]
     let previous: Int32?
     var isolatedDraft: Bool? = nil
+    var viewerPID: Int32? = nil
     private static let events: [CGEventType] = [.keyDown, .keyUp, .flagsChanged,
         .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown,
         .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel]
@@ -55,6 +56,49 @@ struct DesktopIdle: Codable {
         events.map { CGEventSource.counterForEventType(.hidSystemState, eventType:$0) }
     }
     var unchanged: Bool { counts == Self.sample() }
+
+    // A guest URI can still make Electron raise its macOS viewer. Never
+    // undo an intervening app switch or input, even on a slow launch.
+    static func returnFocus(_ current: Int32?, _ previous: Int32?, _ viewer: Int32?, unchanged: Bool) -> Bool {
+        unchanged && current != nil && previous != nil && current == viewer && viewer != previous
+    }
+
+    @MainActor static func resume(_ req: Request) async throws -> DesktopIdle {
+        let path = try req.applicationPath()
+        let workspace = NSWorkspace.shared
+        if req.operation == "resumeFocus", let saved = req.idle {
+            let end = ContinuousClock.now + .milliseconds(2200)
+            while saved.unchanged, ContinuousClock.now < end {
+                guard let front = workspace.frontmostApplication else { break }
+                if front.processIdentifier != saved.previous {
+                    if front.executableURL?.path == path,
+                       let pid = saved.previous, let prior = NSRunningApplication(processIdentifier:pid),
+                       returnFocus(front.processIdentifier, pid, saved.viewerPID, unchanged:saved.unchanged) {
+                        prior.activate(options: [])
+                    }
+                    break
+                }
+                try await Task.sleep(nanoseconds:50_000_000)
+            }
+            return saved
+        }
+        var snapshot = try await wait()
+        let viewers = workspace.runningApplications.filter { $0.executableURL?.path == path }
+        guard !viewers.isEmpty else { throw Block("viewer_not_open") }
+        guard viewers.count == 1, let viewer = viewers.first, let front = workspace.frontmostApplication,
+              front.bundleIdentifier != "dev.zoe.claude-manager", snapshot.unchanged,
+              snapshot.previous == front.processIdentifier else { throw Block("gui_busy") }
+        if AXIsProcessTrusted(),
+           let windows = attr(AXUIElementCreateApplication(viewer.processIdentifier), "AXWindows") as? [AXUIElement],
+           windows.isEmpty { throw Block("viewer_not_open") }
+        if viewer.isActive || front == viewer {
+            guard let launch = req.idle, launch.unchanged, let pid = launch.previous,
+                  pid != viewer.processIdentifier else { throw Block("gui_busy") }
+            snapshot = launch
+        }
+        snapshot.viewerPID = viewer.processIdentifier
+        return snapshot
+    }
 
     @MainActor static func wait() async throws -> DesktopIdle {
         let deadline = ContinuousClock.now + .milliseconds(1400)
@@ -859,6 +903,11 @@ struct Main {
             if req.operation == "steer" {
                 try CodexSteer.run(req)
                 FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: ["status":"verified","via":"ax"]))
+                return
+            }
+            if req.managed && (req.operation == "resumeIdle" || req.operation == "resumeFocus") {
+                let snapshot = try await DesktopIdle.resume(req)
+                FileHandle.standardOutput.write(try JSONEncoder().encode(snapshot))
                 return
             }
             if req.operation == "idle" {

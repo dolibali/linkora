@@ -168,7 +168,7 @@ def run_control(payload):
             return result
         if payload.get("operation") == "accessibility" and result.get("accessibility") in ("granted", "denied"):
             return result["accessibility"]
-        if payload.get("operation") == "idle" and isinstance(result.get("counts"), list) and result["counts"]:
+        if payload.get("operation") in ("idle", "resumeIdle", "resumeFocus") and isinstance(result.get("counts"), list) and result["counts"]:
             return result
         if payload.get("operation") == "models" and result.get("status") == "models":
             return {k: result[k] for k in ("models", "current", "current_efforts", "via")}

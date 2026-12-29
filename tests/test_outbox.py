@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from adapters.claude.common import messaging
+from adapters.claude.common.desktop import DesktopAdapter
 from adapters.claude.sandboxes.manager import ClaudeManager
 from adapters.codex.common import steering
 from adapters.codex.desktop import Codex
@@ -388,6 +389,47 @@ class OutboxTests(unittest.TestCase):
             sleep.assert_called_once_with(2)
         self.exchange.assert_called_once()
         self.assertEqual(store.pending("claude_manager")[0]["state"], "unknown")
+
+    def restore_adapter(self, replies):
+        adapter = ClaudeManager(Mock(launch_idle=None))
+        adapter.call = Mock(side_effect=replies)
+        self.enterContext(patch("platforms.macos.process.ROOT", store.STATE))
+        self.enterContext(patch("adapters.gui.run_control"))
+        self.prepare.side_effect = lambda *a, **kw: DesktopAdapter.prepare(adapter, *a, **kw)
+        return adapter.call
+
+    def test_history_recovery_with_steering_queue_and_duplicate_workers(self):
+        call = self.restore_adapter([{"inactive":True}, {"checked_at":1.0}, {"opened":"manager_link"},
+                                     {"cursor":[1,2,3]}, {"cursor":[4,5,6]}])
+        source = "codex:" + str(uuid4())
+        completion.watch(source, self.send("parent1"))
+        self.assertEqual(self.send("queued1")["status"], "queued")
+        with patch.object(ClaudeManager,"steer",return_value={"status":"pending"}) as steer:
+            for _ in range(2):
+                self.assertEqual(self.send("amend01",follow_up_to="parent1")["request_id"],"parent1")
+            steer.assert_called_once()
+        self.exchange.return_value = {"status":"done","text":"OK"}
+        with patch.object(completion,"receipt",return_value="delivered") as wake:
+            for _ in range(2):
+                completion.worker("parent1")
+                self.drain("queued1")
+            wake.assert_called_once_with(self.caller, source.split(":")[1], "parent1","claude_manager","done")
+        self.assertEqual([c.args[0] for c in call.call_args_list],
+                         ["prepare","recovery_check","resume_link","await_active","prepare"])
+        self.assertEqual([c.args[3] for c in self.exchange.call_args_list if c.args[3]],
+                         ["body-parent1","body-queued1"])
+
+    def test_queued_link_transport_loss_never_retries_opener(self):
+        from core.errors import LaunchIssue
+        call = self.restore_adapter([{"inactive":True}, ValueError("busy"), {"inactive":True}, {"checked_at":1.0},
+                                     LaunchIssue("guest", "manager_timeout", "wait")])
+        self.assertEqual(self.send("queued1")["status"], "queued")
+        with patch("core.outbox.time.sleep") as sleep, self.assertRaisesRegex(LaunchIssue,"restore_unconfirmed"):
+            self.drain("queued1")
+        self.drain("queued1")
+        sleep.assert_not_called()
+        self.assertEqual([c.args[0] for c in call.call_args_list].count("resume_link"),1)
+        self.exchange.assert_not_called()
 
     def test_rejected_amendment_restores_cursor(self):
         self.send("parent1")

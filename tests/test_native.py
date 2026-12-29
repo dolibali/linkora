@@ -9,14 +9,14 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from adapters import gui
 from adapters.claude.common import messaging
 from adapters.claude.desktop import ClaudeDesktop, runtime
-from adapters.claude.sandboxes.manager import ClaudeManager
+from adapters.claude.sandboxes.manager import ClaudeManager, guest
 from adapters.registry import destinations
 from core import completion, store
 from core.errors import LaunchIssue
@@ -115,6 +115,29 @@ class NativeDesktop(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"request_conflict"):
             invoke("claude_manager","get_result",{"request_id":"native_01"})
         self.open.assert_not_called()
+
+    def test_manager_link_registers_original_socket_then_one_inbox_write(self):
+        adapter = ClaudeManager(Mock(launch_idle=None))
+        adapter.call = lambda op, **kw: guest.main(dict(op=op, **kw))
+        received = self.listen()
+        def open_link(argv, **kw):
+            self.assertEqual(argv, ["/usr/local/bin/xdg-open", "claude://resume?session="+self.sid])
+            self.register()
+            return Mock(stdout=b"",stderr=b"")
+
+        with patch.object(ClaudeManager, "__enter__", return_value=adapter), \
+                patch.object(gui, "run_control"), patch.object(guest, "desktop_running", return_value=True), \
+                patch.object(guest, "check_network") as network, patch.object(guest, "Path"), \
+                patch.object(guest, "os"), patch.object(guest, "subprocess") as opener, \
+                patch.object(messaging, "history", return_value=[{"id":self.sid}]):
+            opener.run.side_effect = open_link
+            result = invoke("claude_manager", "send_message", self.options)
+            self.assertEqual((result["text"], result["via"], received.result()), ("OK","inbox","OK?"))
+            read = invoke("claude_manager","get_result",dict(request_id="native_01",wait=0))
+            self.assertEqual(read["turn"], result["turn"])
+            self.assertTrue(invoke("claude_manager","send_message",self.options)["replayed"])
+            opener.run.assert_called_once()
+            network.assert_called_once()
 
     def test_unconfirmed_peer_delivery_never_retries_in_composer(self):
         self.register()

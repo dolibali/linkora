@@ -109,6 +109,8 @@ class DesktopAdapter(AbstractContextManager):
         with launch_lock(self.lock_name):
             opened = self.call("desktop").get("desktop_offline")
             if opened:
+                if op == "prepare":
+                    self.before_reopen(args["sid"])
                 self.runtime.open_desktop()
             end = time.monotonic() + 15
             while time.monotonic() < end:
@@ -138,6 +140,9 @@ class DesktopAdapter(AbstractContextManager):
         self.runtime.ensure()
         return self.call("prepare", sid=sid).get("cursor")
 
+    def before_reopen(self, sid):
+        """Managed desktops verify the guest before a cold launch."""
+
     def prepare(self, sid, *, idle_wait=0):
         info = self.ready("prepare", sid=sid, **({"wait": idle_wait} if idle_wait else {}))
         if not info.get("inactive"):
@@ -155,6 +160,7 @@ class DesktopAdapter(AbstractContextManager):
             # The guest is running, but the Mac viewer has no window. Open
             # it once, then recheck the UUID and idle state before navigation.
             with launch_lock(self.lock_name):
+                self.before_reopen(sid)
                 self.runtime.open_desktop()
             return self.restore_history(sid)
 
