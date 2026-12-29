@@ -10,7 +10,7 @@
 | `list_models` | 查询模型和推理档位 | Codex 调用 App Server。Claude 短暂打开桌面菜单 |
 | `list_sessions` | 按标题或 UUID 片段查找会话，同时返回未完成请求 | 可选 `query`。Claude 目标支持 `wake=true` |
 | `create_session` | 新建会话并自动发送首条消息 | 必填 `request_id`、`message`。Codex 还需要绝对目录 `cwd` |
-| `send_message` | 向已有会话发送一次。不会因为缺少 ID 创建新会话 | 必填 `sid`、`message`，推荐传 `request_id` |
+| `send_message` | 向已有会话发送消息或回答选项 | 发送用 `sid`、`message`，推荐传 `request_id`。回答用 `question_id`、`answer` |
 | `get_result` | 查看原请求的回复，绝不重发 | 必填 `request_id`，可选 `offset`、`limit`、`wait`。Claude 手动补交草稿后可指定 `sid` |
 
 - 只有一个目标时可以省略 `target`。同时启用多个目标时，除 `list_agents` 外都须传目标，如 `"target":"claude_manager"`。没有跨目标回退。Manager 识别账号后在结果里附带 `account`。
@@ -35,6 +35,29 @@ discussion_language = "zh-CN"
 
 - 新任务采用提交时的设置，排队后改配置也不会改变这条消息。按原请求号插话沿用原任务设置。直接对 Codex 的 `turn:` 插话时使用当前设置。
 - 保存配置后，下次查询工具列表或调用工具时检查更新。客户端缓存了旧描述时可刷新工具列表或重连 MCP。若共享服务在升级到 0.13.0 前已经启动，所有旧连接正常断开、服务退出后，新连接才会自动检测后续配置变更。
+
+### 双向选择题
+
+Codex 和 Claude 都能接收对方的技术选择题。发送时直接等到结果或在通知后调用 `get_result`，第一页可包含以下字段。
+
+```json
+{"question_id":"<原样复制问题 ID>","question":"测试数据用哪种格式？","options":["CSV","JSON"],"blocking":false}
+```
+
+假设问题来自 Claude Manager，确定选 CSV 后调用一次即可。
+
+```json
+{"name":"send_message","arguments":{"target":"claude_manager","question_id":"<原样复制问题 ID>","answer":"CSV"}}
+```
+
+- 反向调用把目标换为 `codex`。保留选项原文，不翻译或使用序号。即使设置了讨论语言，选项也按原文匹配。回答时省略 `message`、`request_id`、`follow_up_to`、模型和强度。
+- `blocking=false` 表示原轮次已结束。Linkora 核对会话和最新轮次后，在后台发一条选择消息。新回复用返回的请求号读取，需要通知可单独传 `notify=true`。原问题随完成结果返回，不单独唤醒。原生建议卡片可能保留。
+- `blocking=true` 表示原任务正在等答案。仅当 Linkora 持有 Codex App Server 原连接且能核实普通提问来源时，才向原请求提交一次。沿用原请求号和完成通知，省略 `notify`。已开启回调时，未读阻塞问题可在发起方空闲后另提醒一次。提交回执 `submitted` 表示已经写入连接，最终结果仍以原号查询。
+- 已回答、会话已更新或目标忙碌时，不会把旧答案排进下一轮。遇到 `answer_recorded` 或 `already_answered` 用返回的请求号查原回执，遇到 `question_inactive` 则停止回答。结果不明时保留请求号，不换号补发。
+
+支持 Claude Desktop 已确认的结束建议和 Codex 返回的结构化选项。没有原生提问能力时，可以让对方只返回 `{"type":"question","question":"测试数据用哪种格式？","options":["CSV","JSON"]}`。普通任务不会自动添加这段提示。一次支持一道题、2～10 个不同的文字选项，不从普通问句猜测答案。
+
+这条路径不会操作鼠标、切换窗口或代点审批。涉及用户授权、凭据或危险操作时由用户决定。桌面端独占的阻塞弹窗、多题表单或无法核实来源的输入请求，请在原客户端处理。
 
 ### 插话和排队
 
@@ -73,7 +96,7 @@ discussion_language = "zh-CN"
 
 - `executing_tool` 表示客户端报告工具正在执行。`waiting_for_tool` 表示还有工具调用没有匹配到结果。`tool_finished` 表示最近一步工具已结束，任务仍在进行，最终答复以 `done` 为准。
 - `last_active_seconds` 只反映当前轮次最近一次可确认的活动。没有时间戳、时钟异常或客户端缺少记录时会省略相应字段。仅凭等待时间无法判断卡死或需要授权。
-- 仅在 Codex 明确报告当前会话等待审批或用户输入时，可能看到 `waiting_for_approval` 或 `waiting_for_input`。请用户在原客户端处理，保留原请求号。Claude 的工具等待记录无法单独证明需要审批。
+- Codex 明确报告等待审批或用户输入时，可能看到 `waiting_for_approval` 或 `waiting_for_input`。仅有 `question_id` 的普通技术题可按[双向选择题](#双向选择题)处理，其他情况请用户在原客户端处理。Claude 的工具等待记录无法单独证明需要审批。
 - Claude 复用本次读取的会话记录。Codex 对已匹配的长任务，在单次等待超过 20 秒后将状态检查间隔逐渐放宽至最多 5 秒，只在返回进度时按需读取最新一项。进度不包含工具参数或输出，不新增后台轮询，不触发或消耗完成通知。
 
 ### 双向自动回调
@@ -320,6 +343,7 @@ claude mcp add --scope user linkora -- "$PY" -IB "$PWD/linkora" serve codex --ca
 | Codex 启动 Manager | 主程序退出、沙箱停止、Claude Desktop 关闭后，按 Manager 自身流程启动、打开桌面并查询历史 | Manager 后台服务仍在运行。网络和代理检查由 Manager 负责 |
 | Claude 启动 ChatGPT | 用户从沙箱中提交任务，ChatGPT 从退出状态启动。指定目录、模型和低推理档位，生成一条新会话，Claude 同步取得唯一回复 | 此次验证同步等待，异步回调单独测试 |
 | 会话和回调 | 两端已注册 MCP 均验证过新建、续聊、异步通知和回读。沙箱重启后可按原号回读已匹配摘要的首轮及续聊记录 | 对方是否执行工具取决于权限、模型、审批和额度 |
+| 双向选择题 | 用独立 MCP 测试连接向两端实发结构化问题、回答并回读。回放 Claude 结束建议和 Codex 已答卡片 | Codex 阻塞输入只做了本地协议与套接字测试。模型可能拒绝其他会话要求弹窗的请求 |
 | 工作区 | 已有目录、按起始分支创建独立 worktree、保留原分支和未提交改动 | 不负责新建仓库或客户端项目分组 |
 | 桌面界面 | 已测试 Manager 模型和推理档位切换、长文本核验、搜索与分组展开，已在本机验证 Codex 控件切换 | 没有完整验证所有历史恢复路径或每种调用方授权组合 |
 | 原生 Claude Desktop | 本机临时模拟会话、Socket、kqueue、回执和隔离测试 | 尚无真实原生客户端的端到端结果 |

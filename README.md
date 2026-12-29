@@ -66,7 +66,7 @@ Older connections pick up the relay on their next normal MCP reconnect. If the r
 | `list_models` | List models and available effort levels. Claude may briefly open a menu. |
 | `list_sessions` | Find a session by title or UUID. Claude targets support explicit `wake=true`. |
 | `create_session` | Start a session and send the first task. Optionally choose a model, effort, workspace, worktree and base branch. Codex requires an absolute `cwd`. |
-| `send_message` | Send a separate task by `sid`, or amend a running task with `follow_up_to`. |
+| `send_message` | Send a task by `sid`, amend it with `follow_up_to`, or answer a choice by `question_id`. |
 | `get_result` | Retrieve the reply using the original `request_id`. Supports waiting and pagination. |
 
 **Need the reply this turn?** Set `wait=120` for up to 120 seconds. If still pending or queued, call `get_result` with the same `request_id` and `wait=120`. Notifications are off by default.
@@ -74,6 +74,12 @@ Older connections pick up the relay on their next normal MCP reconnect. If the r
 While `status=running`, a receipt can include `activity` and `last_active_seconds` for the matched turn. A finished tool is one step. Wait for `status=done` for the answer. Missing activity alone does not indicate a stall.
 
 **Working in the background?** Set `notify=true`. On `notification=watching`, finish other work and end your turn. Sleeping or polling keeps the caller busy and delays the notice. If you need the result sooner, use the same `get_result` call. A final read by the caller before dispatch skips the notice. Notifications require caller metadata and may start another model turn.
+
+**Answering a technical question.** In either direction, a reply can include `question_id`, `question`, `options` and `blocking`. Call `send_message` on the same target with `question_id` and the exact option label as `answer`. Leave approvals, secrets and sensitive decisions to the user.
+
+- With `blocking=false`, the choice belongs to a completed turn. A background message continues that session under a new request ID. It does not click or dismiss the old card. Use the returned ID to read the next reply. A new task or a manual reply can invalidate the choice.
+- With `blocking=true`, Linkora can answer a verified, single-choice Codex input request on its original App Server connection. This keeps the original request ID and completion notice. With notifications enabled, an unanswered blocking question can send one additional idle notice.
+- For clients without native questions, the other agent can return only `{"type":"question","question":"Which format?","options":["CSV","JSON"]}`. Linkora adds no prompt to ordinary tasks. If the question is stale or delivery is uncertain, read the existing receipt instead of sending another answer.
 
 **Busy sessions.** Independent tasks wait in order and keep their own receipts. To amend a running task, send to the same session with a fresh `request_id` and `follow_up_to` set to the original ID. Read the original result and reuse its callback. Claude may process a late update in the next turn.
 

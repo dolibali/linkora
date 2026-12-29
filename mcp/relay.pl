@@ -38,6 +38,10 @@ sub unavailable {
         my $req = eval { JSON::PP::decode_json($pending{$tag}) };
         next unless ref($req) eq 'HASH' && defined $req->{id};
         my $rid = eval { $req->{params}{arguments}{request_id} };
+        my $qid = eval { $req->{params}{arguments}{question_id} };
+        if (defined $qid && $qid =~ /\A([A-Za-z0-9_-]{6,48})\.([bn])([0-9a-f]{24})\z/) {
+            $rid = $2 eq "b" ? $1 : "ans_$3";
+        }
         $rid //= "${key}_$tag" if (eval { $req->{params}{name} } // '') eq 'send_message';
         my $error = {code => -32000, message => "Linkora unavailable. Check original request. Do not resend."};
         $error->{data} = {request_id => $rid} if defined $rid && !ref($rid);

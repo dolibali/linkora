@@ -10,6 +10,7 @@ import sys
 import time
 from uuid import UUID
 
+from core.questions import explicit
 from .transcript import Reply, bind_draft, checkpoint, require
 
 HOME = Path.home() / ".claude"
@@ -314,6 +315,27 @@ def failed_reply(reason):
             "action": action}
 
 
+def next_choice(stream, reply, answer, identity):
+    item = reply.question or explicit(answer)
+    if not item:
+        return {}
+    # Later UI bookkeeping is harmless. Any new input or incomplete tail
+    # invalidates this suggestion without invalidating the original answer.
+    tail = stream.read(65537)
+    if len(tail) > 65536 or tail and not tail.endswith(b"\n"):
+        return {}
+    for line in tail.splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            return {}
+        if not isinstance(row, dict) or row.get("type") not in (
+                "system", "file-history-snapshot", "last-prompt", "ai-title", "data-flow-records",
+                "api-request-route", "cost-state"):
+            return {}
+    return {"_choice": item, "_checkpoint": [*identity, stream.tell()]}
+
+
 def watch(path, req, target):
     # Nonblocking reads need no kernel watcher or extra descriptor.
     with (ipc().watch_file(path) if req["wait"] else nullcontext()) as changed:
@@ -362,6 +384,7 @@ def watch(path, req, target):
                         return failed_reply(reply.failure)
                     if answer:
                         return {"status": "done", "text": answer, "turn": reply.final, "tool_calls": reply.tool_calls,
+                                **next_choice(stream, reply, answer, identity),
                                 **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
                 if req["op"] == "steer":
                     # A fast second call can beat the inbox transcript append.

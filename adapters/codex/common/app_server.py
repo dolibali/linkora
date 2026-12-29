@@ -10,6 +10,7 @@ import time
 from core import __version__
 from core.errors import LaunchIssue
 from core.progress import progress
+from . import questions
 
 
 def unfinished(rows):
@@ -43,12 +44,19 @@ def find_reply(row, marker):
         return {"status": "failed" if failed else "running", "turn": row["id"]}
     answers = [i["text"] for i in items if i["type"] == "agentMessage"
                and i.get("phase") == "final_answer" and i.get("text")]
-    if not answers:
+    item = questions.suggestion(items, answers[-1] if answers else "")
+    if not answers and not item:
         return {"status": "running", "turn": row["id"]}
-    return {"status": "done", "turn": row["id"], "text": answers[-1]}
+    data = {"status": "done", "turn": row["id"], "text": answers[-1] if answers else ""}
+    if item:
+        data.update(_choice=item, _checkpoint=row["id"])
+    return data
 
 
 class AppServer:
+    pending = rollout = input_ready = None
+    answer = staticmethod(questions.answer)
+
     @cached_property
     def bin(self):
         return self.cli()
@@ -84,6 +92,8 @@ class AppServer:
         return self
 
     def __exit__(self, *args):
+        if self.pending:
+            self.pending.close()
         if self.p:
             self.p.stdin.close()
             try:
@@ -124,7 +134,16 @@ class AppServer:
             self.buf.extend(chunk)
         line, _, self.buf = self.buf.partition(b"\n")
         msg = json.loads(line)
+        if self.pending and msg.get("method") == "serverRequest/resolved" and self.pending.item:
+            p = msg["params"]
+            if p.get("threadId") == self.pending.sid and p.get("requestId") == self.pending.rpc_id:
+                self.pending.close()
         if "method" in msg and "id" in msg:
+            if (self.pending and msg["method"] == "item/tool/requestUserInput"
+                    and self.pending.open(msg)):
+                if self.input_ready:
+                    self.input_ready.set()
+                return msg
             # Only the user may approve actions. This client has no approval UI.
             self.p.stdin.write((json.dumps({"id": msg["id"], "error": {
                 "code": -32601, "message": "Interactive approval unavailable"}}) + "\n").encode())
@@ -161,6 +180,7 @@ class AppServer:
             opts["config"] = {"model_reasoning_effort": effort}
         result = self.rpc("thread/start", cwd=cwd, **opts)
         thread = result["thread"]
+        self.rollout = thread.get("path")
         if (not self.supports(thread) or result["cwd"] != cwd or thread.get("cwd") != cwd
                 or model and result["model"] != model
                 or effort and (result.get("reasoningEffort") != effort
@@ -180,14 +200,16 @@ class AppServer:
 
     def finish(self, sid, turn, marker, control):
         end = time.monotonic() + 1800
+        if control and self.p:
+            self.pending = questions.Pending(sid, turn, marker, self.rollout, self.p.stdin)
         while time.monotonic() < end:
             if control and self.p and not self.early_completion and b"\n" not in self.buf:
                 ready = select.select([self.p.stdout, control], [], [], max(0, end-time.monotonic()))[0]
                 if not ready:
                     break
-                if control in ready:
+                if control in ready and self.p.stdout not in ready:
                     from .steering import accept
-                    accept(control, self.rpc, sid, turn)
+                    accept(control, self.rpc, sid, turn, self.pending)
                     continue
             event = self.early_completion or self.read_event(end)
             self.early_completion = None
@@ -197,6 +219,8 @@ class AppServer:
             row = params["turn"]
             if params["threadId"] != sid or row["id"] != turn:
                 continue
+            if self.pending:
+                self.pending.close()
             if row["status"] != "completed":
                 return "failed"
             # Persist the turn cursor only when its user input and final answer match.
@@ -237,6 +261,14 @@ class AppServer:
                 break
             page = {"cursor": batch["nextCursor"]}
         match = find_reply({"id": turn, "items": items, "status": "completed"}, marker)
+        if match and "_choice" in match:
+            try:
+                head = self.turns(sid)["data"]
+            except (OSError, EOFError, ValueError, KeyError):
+                head = []
+            if not head or head[0]["id"] != turn or head[0]["status"] != "completed":
+                match.pop("_choice")
+                match.pop("_checkpoint")
         return match or {"status": "unknown", "reason": "turn_unavailable"}
 
     def latest_activity(self, sid, turn):
@@ -300,6 +332,9 @@ class AppServer:
                             result = match
                             if match["status"] == "done":
                                 match["_cursor"] = {"turn": row["id"]}
+                                if row["id"] != key[0]:
+                                    match.pop("_choice", None)
+                                    match.pop("_checkpoint", None)
                             if self.ack_only or match["status"] != "running":
                                 return match
                             break
@@ -310,6 +345,13 @@ class AppServer:
                     break
             left = deadline - time.monotonic()
             matched = active and result["status"] == "running" and result["turn"] == active["id"]
+            if matched and self.report_progress and not self.ack_only:
+                try:
+                    item = questions.contact(sid, marker, active["id"])
+                except (OSError, ValueError):
+                    item = None
+                if item:
+                    return {**result, "activity": "waiting_for_input", "_choice": item}
             if left <= 0:
                 if self.report_progress and matched:
                     if self.waiting and active["status"] == "inProgress":

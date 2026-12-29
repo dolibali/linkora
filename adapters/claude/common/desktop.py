@@ -132,6 +132,11 @@ class DesktopAdapter(AbstractContextManager):
             self.runtime.ensure()
         return self.call("sessions", history=history, sid=sid)["sessions"]
 
+    def prepare_answer(self, sid):
+        # A stale choice must never reopen a window or restore history.
+        self.runtime.ensure()
+        return self.call("prepare", sid=sid).get("cursor")
+
     def prepare(self, sid, *, idle_wait=0):
         info = self.ready("prepare", sid=sid, **({"wait": idle_wait} if idle_wait else {}))
         if not info.get("inactive"):

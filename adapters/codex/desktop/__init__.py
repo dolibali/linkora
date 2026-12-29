@@ -88,6 +88,7 @@ class Codex(AppServer):
         sid = meta["sid"]
         control = stack.enter_context(listen(sid, marker))
         complete = ticket.arm(sid=sid)
+        self.input_ready = ticket.finished
         turn = self.first_turn(sid, text)
         owner = stack.pop_all()
 
@@ -163,6 +164,12 @@ class Codex(AppServer):
         self.ack_only = True
         reply = self.exchange(sid, notice, self.notice_cursor, notice, 12)
         return "delivered" if reply.get("turn") else "queued"
+
+    def prepare_answer(self, sid):
+        self.observed = self.check_thread(sid)
+        rows = self.turns(sid)["data"]
+        if rows and rows[0]["status"] == "completed":
+            return rows[0]["id"]
 
     def prepare(self, sid, *, idle_wait=0):
         self.observed = self.check_thread(sid)

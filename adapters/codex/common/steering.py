@@ -59,6 +59,7 @@ def run_turn(sid, marker, previous, text, cwd, model, effort):
                 print(json.dumps({"status": "rejected", "reason": "steer_unavailable", "delivery": "not_sent"}), flush=True)
                 return
             turn = client.first_turn(sid, text)
+            client.rollout = thread.get("path")
             status = "unknown"
             try:
                 print(json.dumps({"status": "pending", "turn": turn, "delivery": "accepted",
@@ -112,12 +113,17 @@ def listen(sid, marker):
             path.unlink(missing_ok=True)
 
 
-def accept(server, rpc, sid, turn):
+def accept(server, rpc, sid, turn, pending=None):
     with server.accept()[0] as client:
         client.settimeout(2)
         try:
             with client.makefile("rb") as stream:
                 body = stream.read(8193)
+            if pending and body.startswith(b"\0") and len(body) <= 8192:
+                msg = json.loads(body[1:])
+                if isinstance(msg, dict):
+                    client.sendall(json.dumps(pending.handle(msg)).encode())
+                return
             if not body.strip() or len(body) > 8192 or b"\0" in body:
                 return
             try:
@@ -128,5 +134,5 @@ def accept(server, rpc, sid, turn):
                 return
             if result.get("turnId") == turn:
                 client.sendall(b"accepted")
-        except (OSError, UnicodeError):
+        except (OSError, ValueError, RecursionError):
             pass  # A disconnected caller must not cancel the original turn.

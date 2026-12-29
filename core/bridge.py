@@ -93,7 +93,8 @@ def check_settings(model, effort):
 
 
 def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=2400, offset=0,
-            model=None, effort=None, follow_up_to=None, steerable=None, _dequeue=False, _background=False):
+            model=None, effort=None, follow_up_to=None, steerable=None, _dequeue=False, _background=False,
+            _answering=False, _expected=None):
     if agent not in ADAPTERS:
         raise ValueError("unsupported_agent")
     if not all(type(n) is int for n in (wait, limit, offset)) or not (
@@ -127,7 +128,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             if message is None or settings or steerable is not None:
                 raise ValueError("invalid_follow_up")
             return follow_up(db, agent, sid, request_id, follow_up_to, message, body_digest)
-        can_queue = "queue" in getattr(ADAPTERS[agent], "capabilities", ())
+        can_queue = _expected is None and "queue" in getattr(ADAPTERS[agent], "capabilities", ())
         from core.outbox import enqueue, wait_for_slot
         old = db.execute("SELECT * FROM tickets WHERE id=?", (request_id,)).fetchone()
         # Match retries against the caller's original text. A queued task keeps
@@ -211,7 +212,11 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 if settings:
                     a.validate_settings(model, effort)
                 try:
-                    if _dequeue:
+                    if _expected is not None:
+                        cursor = a.prepare_answer(sid)
+                        if cursor != _expected:
+                            raise ValueError("question_inactive")
+                    elif _dequeue:
                         cursor = a.prepare(sid, idle_wait=min(30, max(0, deadline - int(time.time()))))
                         if not db.execute("SELECT 1 FROM tickets WHERE id=? AND state='queued' AND unixepoch()<?",
                                           (request_id, deadline)).fetchone():
@@ -229,7 +234,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                         body_digest = hashlib.sha256(outgoing.encode()).hexdigest()
                     cursor = bind_message(cursor, body_digest)
                 if hasattr(a, "select_owner"):
-                    a.select_owner(db, sid, steerable)
+                    a.select_owner(db, sid, True if _expected is not None else steerable)
                 try:
                     reserve(db, agent, sid, request_id, digest, cursor, queued=_dequeue)
                 except ValueError as exc:
@@ -321,6 +326,9 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             from core.completion import resume
             resume(db, request_id)
             data.update(notification(db, request_id))
+        if "_choice" in data:
+            from core.questions import publish
+            publish(db, agent, sid, data, offset, _answering)
         if "text" in data:
             text = data["text"]
             data["text"] = text[offset:offset + limit]

@@ -4,6 +4,7 @@ import json
 import re
 
 from core.progress import progress
+from core.questions import choice
 
 
 def require(ok, why):
@@ -39,6 +40,7 @@ class Reply:
 
     def _reset_activity(self, timestamp=None):
         self.open_tools = set()
+        self.wrap_up = self.question = None
         self.last_active = timestamp
         self.tool_finished = False
 
@@ -68,6 +70,7 @@ class Reply:
                 require(isinstance(item.get("origin"), dict) and item["origin"].get("kind") == "peer"
                         and peer_matches(item.get("prompt"), self.follow[0]), "interleaved_turn")
                 self.follow.pop(0)
+                self.wrap_up = self.question = None
             return
         if j.get("type") not in ("user", "assistant", "system"):
             return
@@ -96,6 +99,10 @@ class Reply:
                     key = b.get("tool_use_id")
                     if isinstance(key, str) and key in self.open_tools:
                         self.open_tools.remove(key)
+                        if self.wrap_up and self.wrap_up["key"] == key:
+                            if not b.get("is_error"):
+                                self.question = self.wrap_up
+                            self.wrap_up = None
                         self.last_active = j.get("timestamp")
                         self.tool_finished = True
                 if has_result:
@@ -169,6 +176,12 @@ class Reply:
                     key = b.get("id")
                     if real and isinstance(key, str) and key:
                         self.open_tools.add(key)
+                        self.wrap_up = self.question = None
+                        if b.get("name") == "mcp__ccd_turn__wrap_up":
+                            args = b.get("input")
+                            actions = args.get("actions") if isinstance(args, dict) else None
+                            if isinstance(actions, list) and all(isinstance(a, dict) for a in actions):
+                                self.wrap_up = choice(key, args.get("ask"), [a.get("label") for a in actions])
         mid = msg.get("id")
         if not mid:
             return

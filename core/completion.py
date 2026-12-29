@@ -94,6 +94,7 @@ def watch(origin, result, *, inline=False):
     # Errors here must never make a successful first send look like a rejection.
     try:
         with closing(database()) as db:
+            mark_question_read(db, result, origin)
             inserted = db.execute("INSERT OR IGNORE INTO notifications VALUES(?,?,'watching',unixepoch()+3600)",
                                   (rid, origin)).rowcount
             if inserted and not inline:
@@ -139,7 +140,10 @@ def read_result(agent, opts, meta, caller):
             data = request(agent, **opts)
             status = data["status"]
             final = status == "failed" or status == "done" and "text" in data
-            if final and (not verify_tool or matches_origin(row["origin"], meta, caller, rid)):
+            if (final or data.get("blocking")) and (not verify_tool or matches_origin(row["origin"], meta, caller, rid)):
+                if not final:
+                    mark_question_read(db, data, row["origin"])
+                    return data
                 if db.execute("UPDATE notifications SET state='consumed' WHERE id=? AND state='watching' "
                               "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?)", (rid, rid, status)).rowcount:
                     data["notification"] = "consumed"
@@ -167,6 +171,47 @@ def receipt(client, origin, rid, target, status):
     label = {"codex": "Codex", "claude_manager": "Claude", "claude_desktop": "Claude"}.get(target, target)
     notice = f"{label} {'已完成' if status == 'done' else '执行失败'} {rid}。"
     return client.notify(origin, notice)
+
+
+def mark_question_read(db, result, origin):
+    if result.get("blocking") and result.get("question_id"):
+        db.execute("INSERT OR IGNORE INTO notifications VALUES(?,?,'consumed',unixepoch()+3600)",
+                   (result["question_id"], origin))
+
+
+def question_notice(rid, qid, closed):
+    """Only a live blocking RPC needs an extra idle notice. Leave the final watch alone."""
+    try:
+        with closing(database()) as db, ExitStack() as stack:
+            client, delay = None, .5
+            while not closed.wait(delay):
+                row = db.execute("SELECT origin,expires FROM notifications WHERE id=? AND state='watching' "
+                                 "AND expires>unixepoch() AND NOT EXISTS(SELECT 1 FROM notifications WHERE id=?)",
+                                 (rid, qid)).fetchone()
+                if not row:
+                    return
+                source, _, sid = row["origin"].partition(":")
+                delay = min(5, delay * 2)
+                if client is None:
+                    client = stack.enter_context(ADAPTERS[source]())
+                if not client.notification_ready(sid, 5) or closed.is_set():
+                    continue
+                if not db.execute("INSERT OR IGNORE INTO notifications SELECT ?,origin,'sending',expires "
+                                  "FROM notifications WHERE id=? AND state='watching' AND expires>unixepoch() "
+                                  "AND NOT EXISTS(SELECT 1 FROM notification_reads WHERE id=? AND expires>unixepoch())",
+                                  (qid, rid, rid)).rowcount:
+                    continue
+                if closed.is_set():
+                    state = "cancelled"
+                else:
+                    state = client.notify(sid, f"Codex 等待选择 {rid}。")
+                if state == "busy_before_send":
+                    db.execute("DELETE FROM notifications WHERE id=? AND state='sending'", (qid,))
+                    continue
+                db.execute("UPDATE notifications SET state=? WHERE id=?", (state, qid))
+                return
+    except Exception:
+        return  # A notice failure cannot cancel the RPC or replay an uncertain notice.
 
 
 def claim(db, rid, status, expires, stack, source, sid):

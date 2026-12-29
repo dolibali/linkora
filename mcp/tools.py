@@ -60,9 +60,9 @@ def tools(allowed):
     required = ("message", "request_id") + (("cwd",) if all(a.requires_cwd for a in adapters) else ())
     add("create_session", "Start another agent session. Unique request_id, absolute cwd, optional worktree.",
         {**send, "wait": {**PAGE["wait"], "default": 0}, "cwd": STR, "worktree": BOOL, "base_branch": STR}, required)
-    add("send_message", "Message another agent. Queues if busy. Amend via follow_up_to. Omit unchanged settings. No approvals or refused tasks.",
-        {"sid": STR, **send, **owner, "follow_up_to": follow},
-        ("sid", "message"))
+    add("send_message", "Message another agent with sid + message (queues if busy). Amend via follow_up_to. "
+        "Use question_id + exact answer for technical choices. No approvals or refused tasks.",
+        {"sid": STR, **send, **owner, "follow_up_to": follow, "question_id": STR, "answer": STR})
     read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Recover an exact draft sent manually."}
@@ -131,6 +131,12 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
             sid = None
         return {**sessions(agent, history=True, sid=sid, **opts), "pending": pending(agent, sid)}
     notify = opts.pop("notify", False)
+    answering = "question_id" in opts or "answer" in opts
+    if answering:
+        if not {"question_id", "answer"} <= opts.keys() <= {"question_id", "answer", "sid", "wait", "limit"}:
+            raise ValueError("use_question_id_and_answer_only")
+    elif name == "send_message" and not {"sid", "message"} <= opts.keys():
+        raise ValueError("missing_arguments")
     if "follow_up_to" in opts and (notify or "model" in opts or "effort" in opts or "steerable" in opts):
         raise ValueError("follow_up_inherits_settings_and_callback. Omit model, effort, steerable and notify.")
     if notify:
@@ -138,9 +144,14 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
         origin = check_origin(agent, origin, name, opts.get("request_id"), caller)
         opts.setdefault("wait", 0)
     # Claude matches the original tool arguments before we supply a missing ID.
-    if generated_id and name == "send_message":
+    if generated_id and name == "send_message" and not answering:
         opts.setdefault("request_id", generated_id)
-    if notify:
+    if answering:
+        from core.questions import respond
+        result = respond(agent, **opts, notify=notify)
+        if notify:
+            result = watch(origin, result)
+    elif notify:
         if name == "create_session" and getattr(ADAPTERS[agent], "owns_first_turn", False):
             result = start_detached(agent, origin, opts)
         else:
@@ -156,6 +167,9 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
     notice = result.get("notification")
     binding = notice == "watching" and result.get("reason") == "awaiting_new_session"
     if status in ("queued", "pending", "running") or binding:
+        if result.get("question_id"):
+            result["action"] = "Answer technical choices via send_message(question_id,answer). Ask the user for sensitive decisions."
+            return result
         if result.get("activity") in ("waiting_for_approval", "waiting_for_input"):
             result["action"] = "Tell the user. Resume with this ID after their response. Do not resend."
             return result

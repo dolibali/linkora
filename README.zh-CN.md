@@ -56,6 +56,8 @@ discussion_language = "en"
 
 ## 使用提示
 
+- **回答技术问题**　两端都可以从 `get_result` 取得问题和选项。向同一目标调用 `send_message`，只传 `question_id` 和选项原文 `answer`。结束建议通过后台消息续聊，支持的阻塞问题通过原连接提交。涉及授权、凭据或敏感操作时交给用户。详见[双向选择题](docs/guide.zh-CN.md#双向选择题)。
+
 - **查找目标**　`list_agents`、`list_models` 和 `list_sessions` 分别查询可用应用、模型和会话。
 - **交办任务**　`create_session` 新建后直接发送，`send_message` 复用已有会话。新建 Codex 会话需要绝对工作目录，按需选择模型、推理强度、worktree 和起始分支。
 - **插话和排队**　独立任务遇忙按顺序等待。要补充正在执行的任务，沿用同一会话，给本次消息一个新请求号，并用 `follow_up_to` 指向原请求。共享原结果和回调。Codex 可按完整会话 ID 查询 `follow_up_to`。优先通过原连接或共享 App Server 插话。连接不可用时，尝试入队一次，再通过 macOS 辅助功能操作唯一匹配的「引导」按钮。不会切换窗口或移动鼠标。若返回 `delivery=native_queue`，消息仍在排队，请勿重发。Claude 可能在下一轮处理较晚到达的补充。详见[使用指南](docs/guide.zh-CN.md)。

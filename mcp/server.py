@@ -154,6 +154,12 @@ def interrupted(params, reason="connection_interrupted"):
     if name in ("send_message", "create_session"):
         data.update(request_id=args.get("request_id", params.get("generated_id")), status="unknown",
                     action="Check get_result with this request_id. Do not resend.")
+        if "question_id" in args:
+            from core.questions import answer_id
+            try:
+                data["request_id"] = answer_id(args["question_id"])
+            except ValueError:
+                data.pop("request_id", None)
     return data
 
 
