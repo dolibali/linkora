@@ -17,6 +17,16 @@ def checkpoint(path):
     return [st.st_dev, st.st_ino, st.st_size]
 
 
+def task_handback(item, origin):
+    # Desktop also uses queued_command for its own subtask reports. These
+    # must never consume a pending amendment, even if their text matches.
+    task = origin.get("senderTaskId")
+    tool = origin.get("handbackToolUseId")
+    return (item.get("isMeta") is True and origin.get("handback") is True
+            and isinstance(task, str) and bool(task) and task == origin.get("from")
+            and isinstance(tool, str) and bool(tool) and "verifiedPeerPid" not in origin)
+
+
 class Reply:
     """Read a plain peer task, a composer submission, or a legacy marked turn."""
     def __init__(self, sid, marker, draft=False, expected=None, peer_digest=None, follow=()):
@@ -31,6 +41,8 @@ class Reply:
         self.started = False
         self.prompt_at = None
         self.turn_prompt_id = None
+        self.tail = self.shutdown = None
+        self.resumed = False
         self.follow = list(follow)
         self.continued = False
         self.seen = set()
@@ -52,6 +64,8 @@ class Reply:
         self.turn_prompt_id = prompt.get("turnPromptId")
 
     def progress(self):
+        if self.shutdown:
+            return {"activity": "awaiting_resume"}
         if self.stopped or self.final or self.server_error or self.failure:
             return {}
         activity = "tool_finished" if self.tool_finished else None
@@ -59,30 +73,91 @@ class Reply:
             activity = "waiting_for_tool"
         return progress(activity, self.last_active)
 
+    def _resume(self, j, msg, parent):
+        # The host may insert one synthetic acknowledgement before appContinue.
+        # Both links must descend directly from this prompt's shutdown record.
+        require(j.get("parentUuid") == parent, "interleaved_turn")
+        if (j["type"] == "assistant" and parent == self.shutdown and not j.get("isApiErrorMessage")
+                and msg.get("model") == "<synthetic>" and msg.get("stop_reason") == "stop_sequence"):
+            return
+        prompt = j.get("turnPromptId")
+        require(j["type"] == "user" and j.get("appContinue") is True and j.get("isMeta") is True
+                and j.get("turnOrigin") == "host_synthetic" and j.get("hostSaysNotTyped") is True
+                and j.get("promptSource") == "system" and isinstance(prompt, str) and prompt.strip()
+                and prompt == j.get("promptId") and prompt != self.turn_prompt_id, "interleaved_turn")
+        self.shutdown = None
+        self.resumed = True
+        # Parallel tool results may share a parent. Keep the descendants of
+        # this continuation only, so a stale branch cannot finish the task.
+        self.seen = {j["uuid"]}
+        self.stopped = False
+        self._start(j)
+
+    def _new_human_turn(self, j):
+        other = j.get("turnPromptId")
+        return (j.get("turnOrigin") == "human" and not j.get("isMeta")
+                and isinstance(other, str) and other.strip()
+                and isinstance(self.turn_prompt_id, str) and self.turn_prompt_id.strip()
+                and other != self.turn_prompt_id)
+
     def feed(self, j):
-        if j.get("isSidechain"):
+        kind = j.get("type")
+        if j.get("isSidechain") or kind not in ("user", "assistant", "system", "attachment"):
             return
-        if j.get("type") == "attachment" and self.started and self.follow:
+        if kind == "attachment":
             item = j.get("attachment", {})
-            if isinstance(item, dict) and item.get("type") == "queued_command":
-                require(j.get("sessionId") == self.sid and j.get("entrypoint") == "claude-desktop",
-                        "session_changed")
-                require(isinstance(item.get("origin"), dict) and item["origin"].get("kind") == "peer"
-                        and peer_matches(item.get("prompt"), self.follow[0]), "interleaved_turn")
-                self.follow.pop(0)
-                self.wrap_up = self.question = None
-            return
-        if j.get("type") not in ("user", "assistant", "system"):
-            return
+            queued = isinstance(item, dict) and item.get("type") == "queued_command"
+            if not self.resumed and not (queued and self.started and (self.follow or self.shutdown)):
+                return
         require(j.get("sessionId") == self.sid and j.get("entrypoint") == "claude-desktop",
                 "session_changed")
         uid = j.get("uuid")
-        if not uid or uid in self.seen:
+        if uid in self.seen:
             return
-        self.seen.add(uid)
+        if self.resumed:
+            require(uid and j.get("parentUuid") in self.seen, "interleaved_turn")
+        if uid:
+            self.seen.add(uid)
+        if kind == "attachment":
+            if queued and (self.follow or self.shutdown):
+                origin = item.get("origin")
+                require(not self.shutdown and isinstance(origin, dict) and origin.get("kind") == "peer",
+                        "interleaved_turn")
+                if origin.get("handback") is True:
+                    require(task_handback(item, origin), "interleaved_turn")
+                    return
+                require(peer_matches(item.get("prompt"), self.follow[0]), "interleaved_turn")
+                self.follow.pop(0)
+                self.wrap_up = self.question = None
+            return
+        if not uid:
+            require(not self.shutdown, "interleaved_turn")
+            return
         msg = j.get("message", {})
         c = msg.get("content", "")
-        if j["type"] == "user":
+        parent, self.tail = self.tail, uid
+        if self.shutdown:
+            if kind == "user" and self._new_human_turn(j):
+                self.failure = "interleaved_turn"
+                return
+            return self._resume(j, msg, parent)
+        if kind == "user":
+            if self.started and j.get("interruptedByShutdown") is True:
+                require(j.get("rowSource") == "harness" and j.get("parentUuid") == parent
+                        and isinstance(self.turn_prompt_id, str) and self.turn_prompt_id.strip()
+                        and j.get("promptId") == self.turn_prompt_id and not j.get("turnOrigin")
+                        and c == [{"type": "text", "text": "[Request interrupted by user]"}],
+                        "interleaved_turn")
+                self.shutdown = uid
+                self.prompt_at = j.get("timestamp", self.prompt_at)
+                self.stopped = True
+                self.server_error = False
+                self.final = None
+                self.parts.clear()
+                self._reset_activity()
+                return
+            if self.started and j.get("appContinue"):
+                raise ValueError("interleaved_turn")
             # Desktop records auto-compaction as a user row within the original turn.
             if j.get("isCompactSummary") is True:
                 prompt_id = j.get("turnPromptId")
@@ -139,10 +214,7 @@ class Reply:
             elif self.started and (not j.get("isMeta") or j.get("turnOrigin") == "peer"):
                 # "Send now" can start another human turn before the stop hook.
                 # The original prompt was received. Its answer is no longer attributable.
-                other = j.get("turnPromptId")
-                if (j.get("turnOrigin") == "human" and isinstance(other, str) and other.strip()
-                        and isinstance(self.turn_prompt_id, str) and self.turn_prompt_id.strip()
-                        and self.turn_prompt_id != other):
+                if self._new_human_turn(j):
                     self.failure = "interleaved_turn"
                     return
                 raise ValueError("interleaved_turn")

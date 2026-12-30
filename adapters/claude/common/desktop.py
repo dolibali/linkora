@@ -93,6 +93,9 @@ class DesktopAdapter(AbstractContextManager):
                 if str(exc) == "folder_confirmation_required":
                     exc.action = ("Workspace confirmation could not be verified. Do not open another draft. "
                                   "After manual submission, use get_result with this request_id and the new sid.")
+                elif str(exc) in ("gui_busy", "gui_interrupted", "target_in_background", "window_occluded"):
+                    exc.action = ("Unsent draft may be open. Ask the user to check it. After manual submission, "
+                                  "use get_result with this request_id and the exact new sid. Do not resend.")
                 raise
             except Exception:
                 pass  # An uncertain submission is resolved by its marked first turn.

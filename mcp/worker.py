@@ -24,6 +24,8 @@ def call(allowed, caller, params):
         data, error = e.result(), True
     except (ValueError, RuntimeError) as e:
         data, error = {"error": str(e)[:160]}, True
+        if str(e) == "draft_identity_mismatch":
+            data.update(retryable=False, action="First message or workspace differs. Stop and report the mismatch. Do not resend.")
     except Exception as e:
         data, error = {"error": type(e).__name__}, True
     return tagged(agent, data) if agent else data, error

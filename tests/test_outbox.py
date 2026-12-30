@@ -106,8 +106,13 @@ class OutboxTests(unittest.TestCase):
         blocked = self.send("newtask")
         self.assertEqual((blocked["delivery"], blocked["blocked_by"]), ("not_sent", "parent1"))
         self.assertFalse(blocked["retryable"])
+        self.assertIn("New task not sent", blocked["action"])
+        self.assertNotIn("Delivery is uncertain", blocked["action"])
         self.assertNotIn("get_result", blocked["action"])
         self.assertEqual([c.args[3] for c in self.exchange.call_args_list], ["body-parent1", None, None])
+        refused = self.send("amend01", follow_up_to="parent1")
+        self.assertEqual((refused["delivery"], refused["retryable"]), ("not_sent", False))
+        self.assertNotIn("get_result", refused["action"])
         self.launch.assert_not_called()
 
     def test_only_one_read_can_unblock_a_legacy_unknown(self):

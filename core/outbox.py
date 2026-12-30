@@ -163,6 +163,10 @@ def follow_up(db, agent, sid, rid, parent, message, digest):
         from core.bridge import request
         current = request(agent, request_id=parent, wait=0, limit=1)
         if current["status"] in ("unknown", "pending"):
+            if current.get("retryable") is False:
+                return {"request_id": parent, "follow_up_id": rid, "status": "rejected", "delivery": "not_sent",
+                        "reason": "turn_not_verified", "retryable": False,
+                        "action": "Amendment not sent. Stop and report the unverified original request_id."}
             return {"request_id": parent, "follow_up_id": rid, "status": "rejected", "delivery": "not_sent",
                     "reason": "turn_not_verified", "action": "Check get_result with the original request_id. Do not resend."}
         if current["status"] != "running":

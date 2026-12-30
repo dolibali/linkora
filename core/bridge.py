@@ -189,7 +189,8 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 if active and active["state"] == "unknown":
                     if prior.get("retryable") is False and prior.get("request_id") == active["id"]:
                         return {"request_id": request_id, "status": "rejected", "delivery": "not_sent",
-                                "blocked_by": active["id"], **receipt_error(prior["reason"])}
+                                "blocked_by": active["id"], "reason": prior["reason"], "retryable": False,
+                                "action": "New task not sent. Earlier receipt unverified. Stop and report both IDs."}
                     return {"request_id": request_id, "status": "rejected", "delivery": "not_sent",
                             "reason": "session_busy_check_pending", "blocked_by": active["id"],
                             "action": "Use get_result with blocked_by as request_id and wait=120. The earlier request may still be active."}

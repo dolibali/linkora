@@ -148,6 +148,9 @@ class GUITests(unittest.TestCase):
         self.controls.side_effect = gui.issue("gui_interrupted")
         result = self.create()
         self.assertEqual((result["reason"], result["delivery"]), ("gui_interrupted", "not_sent"))
+        self.assertTrue(result["draft_open_requested"])
+        self.assertIn("get_result", result["action"])
+        self.assertIn("Do not resend", result["action"])
         self.assertEqual(self.controls.call_args.kwargs["idle"], self.idle.return_value)
         self.assertTrue(self.create()["replayed"])
         self.draft.assert_called_once()
@@ -187,6 +190,12 @@ class GUITests(unittest.TestCase):
                 self.result(sid=self.sid)
             bind.assert_not_called()
             bind.side_effect = ValueError("draft_identity_mismatch")
+            from mcp.worker import call
+            error, failed = call("claude_manager", "codex", {"name":"get_result", "arguments":{
+                "request_id":"auto1234", "sid":self.new, "wait":0}})
+            self.assertTrue(failed)
+            self.assertFalse(error["retryable"])
+            self.assertIn("Do not resend", error["action"])
             with self.assertRaisesRegex(ValueError, "draft_identity_mismatch"):
                 self.result(sid=self.new)
             bind.side_effect = None

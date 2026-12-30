@@ -291,21 +291,28 @@ def notify(req):
     return watch(path, dict(req, cursor=checkpoint(path), wait=12), current)
 
 
-def interrupted_after_restart(reply):
-    """An idle UI alone does not prove that an unfinished turn was interrupted."""
+def prompt_time(reply):
     from datetime import datetime
-    if not isinstance(reply.prompt_at, str) or reply.final or reply.follow:
-        return False
     try:
         prompt = datetime.fromisoformat(reply.prompt_at)
-        if prompt.tzinfo is None:
-            return False
-        sent = prompt.timestamp()
-        rows = resolve(reply.sid)
+        return prompt.timestamp() if prompt.tzinfo else None
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def interrupted_after_restart(reply, sent):
+    """An idle UI alone does not prove that an unfinished turn was interrupted."""
+    if sent is None or reply.final or reply.follow:
+        return False
+    try:
+        rows = resolve(reply.sid, restoring=True) if reply.shutdown else resolve(reply.sid)
         if rows:
             started = rows[0].get("startedAt")
             return (len(rows) == 1 and rows[0].get("status") == "idle"
                     and type(started) is int and sent < started / 1000 <= time.time())
+        if reply.shutdown:
+            # Desktop explicitly recorded this prompt's shutdown and no owner remains.
+            return True
         # An inactive session alone is insufficient. Its guest must have rebooted.
         return sent < time.time() - float(Path("/proc/uptime").read_text().split()[0]) - 1
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
@@ -358,7 +365,7 @@ def watch(path, req, target):
             # The guest can renumber both device and inode. Only recover at
             # the exact saved line boundary, never search for a similar turn.
             remounted = False
-            if (sys.platform == "linux" and req.get("op") == "result" and target is None
+            if (sys.platform == "linux" and ((req.get("op") == "result" and target is None) or req.get("op") == "steer")
                     and (reply.expected or reply.peer_digest)):
                 opened = os.fstat(stream.fileno())
                 identity = [opened.st_dev, opened.st_ino]
@@ -392,23 +399,39 @@ def watch(path, req, target):
                                 **next_choice(stream, reply, answer, identity),
                                 **({"follow_up": "next_turn" if reply.continued else "in_turn"} if binding.get("follow") else {})}
                 if req["op"] == "steer":
+                    # Never steer an old guest's turn based on its offset alone.
+                    require(not remounted or reply.resumed, "transcript_changed")
                     # A fast second call can beat the inbox transcript append.
                     left = deadline - time.monotonic()
                     if not reply.started and changed and left > 0 and changed(left):
                         continue
                     require(reply.started and not reply.stopped and not reply.follow, "turn_not_ready")
-                    if target["status"] == "idle":
+                    if remounted or target["status"] == "idle":
                         target = same_process(target)
                     deliver(target, req["text"], path, [*identity, stream.tell()], follow_up=True)
                     return {"status": "pending", "delivery": "unconfirmed"}
-                if remounted:
+                if remounted or reply.shutdown:
                     require(reply.started, "transcript_changed")
-                    if not line and interrupted_after_restart(reply):
+                    # One restart window shared by all readers, including wait=0.
+                    # An intermediate acknowledgement must not end it early.
+                    sent = prompt_time(reply)
+                    grace = sent + 90 - time.time() if reply.shutdown and sent is not None else 0
+                    if 0 < grace <= 90:
+                        left = deadline - time.monotonic()
+                        if left > 0:
+                            changed(min(left, grace))
+                            continue
+                    elif not line and interrupted_after_restart(reply, sent):
                         # Recheck after discovery in case the session resumed meanwhile.
                         state = checkpoint(path)
                         require(state[:2] == identity, "transcript_changed")
                         if state[2] != stream.tell():
                             continue
+                        if reply.shutdown:
+                            # A late appContinue may still arrive. Leave the original
+                            # cursor readable instead of freezing a terminal error.
+                            return {"status": "failed", "reason": "desktop_interrupted", "delivery": "received",
+                                    "action": "Claude stopped. Keep this ID for recovery. Do not resend."}
                         return {"status": "failed", "reason": "turn_interrupted", "delivery": "received",
                                 "action": "Interrupted after restart. Do not replay. Send new work with a fresh request_id."}
                     remounted = False
