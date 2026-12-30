@@ -72,7 +72,7 @@ def existing(db, agent, sid, rid):
                     action="Read this request_id. Do not resend.", **notification(db, rid))
 
 
-def respond(agent, question_id, answer, sid=None, wait=30, limit=2400, *, notify=False):
+def respond(agent, question_id, answer, sid=None, wait=30, limit=2400, *, notify=False, _sender=None):
     from adapters.registry import ADAPTERS, ledger
     from core.bridge import request
     from core.store import database
@@ -110,7 +110,7 @@ def respond(agent, question_id, answer, sid=None, wait=30, limit=2400, *, notify
     # queue an answer behind a newer turn, even if the writer becomes busy.
     try:
         result = request(agent, sid=sid, message="Selected option: " + answer, request_id=rid,
-                         wait=wait, limit=limit, _expected=current["_checkpoint"])
+                         wait=wait, limit=limit, _expected=current["_checkpoint"], _sender=_sender)
     except ValueError:
         with closing(database()) as db:
             if prior := existing(db, agent, sid, rid):

@@ -17,7 +17,13 @@ def database():
     db.row_factory = sqlite3.Row
     db.execute("""CREATE TABLE IF NOT EXISTS tickets (
         id TEXT PRIMARY KEY, agent TEXT, sid TEXT, digest TEXT, cursor TEXT,
-        state TEXT, created INTEGER DEFAULT (unixepoch()))""")
+        state TEXT, created INTEGER DEFAULT (unixepoch()), sender TEXT)""")
+    # Older workers name their columns explicitly and can finish in place.
+    if not db.execute("SELECT 1 FROM pragma_table_info('tickets') WHERE name='sender'").fetchone():
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM pragma_table_info('tickets') WHERE name='sender'").fetchone():
+                db.execute("ALTER TABLE tickets ADD COLUMN sender TEXT")
     db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_active ON tickets(agent, sid)
                   WHERE state IN ('pending','running','unknown')""")
     db.execute("""CREATE INDEX IF NOT EXISTS session_tickets ON tickets(agent, sid, state)""")
@@ -28,15 +34,15 @@ def database():
     return db
 
 
-def reserve(db, agent, sid, rid, digest, cur, *, queued=False):
+def reserve(db, agent, sid, rid, digest, cur, *, queued=False, sender=None):
     try:
         if queued:
             if not db.execute("UPDATE tickets SET state='pending',cursor=? WHERE id=? AND state='queued' "
                               "AND created>unixepoch()-?", (json.dumps(cur), rid, QUEUE_TTL)).rowcount:
                 raise ValueError("queue_cancelled")
             return
-        db.execute("INSERT INTO tickets(id,agent,sid,digest,cursor,state) VALUES(?,?,?,?,?,'pending')",
-                   (rid, ledger(agent), sid, digest, json.dumps(cur)))
+        db.execute("INSERT INTO tickets(id,agent,sid,digest,cursor,state,sender) VALUES(?,?,?,?,?,'pending',?)",
+                   (rid, ledger(agent), sid, digest, json.dumps(cur), sender))
     except sqlite3.IntegrityError:
         raise ValueError("request_or_session_busy") from None
 

@@ -26,6 +26,8 @@ def call(allowed, caller, params):
         data, error = {"error": str(e)[:160]}, True
         if str(e) == "draft_identity_mismatch":
             data.update(retryable=False, action="First message or workspace differs. Stop and report the mismatch. Do not resend.")
+        elif name == "get_result" and str(e).startswith(("notify_", "invalid_caller")) and args.get("notify"):
+            data.update(request_id=args["request_id"], action="Use get_result without notify. Do not resend.")
     except Exception as e:
         data, error = {"error": type(e).__name__}, True
     return tagged(agent, data) if agent else data, error

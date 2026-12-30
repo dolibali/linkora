@@ -145,12 +145,16 @@ class Engine:
 def can_retry(params):
     # Never replay a possible write, including GUI actions, or start a second watcher.
     name, args = params.get("name"), params.get("arguments", {})
-    return name in ("list_agents", "get_result") or (name == "list_sessions" and not args.get("wake"))
+    return (name == "list_agents" or (name == "get_result" and not args.get("notify"))
+            or (name == "list_sessions" and not args.get("wake")))
 
 
 def interrupted(params, reason="connection_interrupted"):
     name, args = params.get("name"), params.get("arguments", {})
     data = {"error": reason, "delivery": "unknown"}
+    if name == "get_result" and args.get("notify"):
+        data.update(request_id=args.get("request_id"), notification="unconfirmed",
+                    action="Read this ID with get_result. Do not resend.")
     if name in ("send_message", "create_session"):
         data.update(request_id=args.get("request_id", params.get("generated_id")), status="unknown",
                     action="Check get_result with this request_id. Do not resend.")

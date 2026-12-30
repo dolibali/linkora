@@ -94,7 +94,7 @@ def check_settings(model, effort):
 
 def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=2400, offset=0,
             model=None, effort=None, follow_up_to=None, steerable=None, _dequeue=False, _background=False,
-            _answering=False, _expected=None):
+            _answering=False, _expected=None, _sender=None):
     if agent not in ADAPTERS:
         raise ValueError("unsupported_agent")
     if not all(type(n) is int for n in (wait, limit, offset)) or not (
@@ -197,7 +197,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
             if active:
                 if not can_queue:
                     raise ValueError("session_busy_check_pending")
-                return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
+                return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable, _sender)
         with ADAPTERS[agent]() as a, ExitStack() as stack:
             a.report_progress = not (_background or _dequeue)
             delivered = False
@@ -226,7 +226,7 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                         cursor = a.prepare(sid)
                 except ValueError as exc:
                     if str(exc) == "busy" and can_queue and not _dequeue:
-                        return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
+                        return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable, _sender)
                     raise
                 if settings:
                     via = a.configure(stack, sid, cursor, model, effort)
@@ -237,13 +237,13 @@ def request(agent, *, sid=None, message=None, request_id=None, wait=30, limit=24
                 if hasattr(a, "select_owner"):
                     a.select_owner(db, sid, True if _expected is not None else steerable)
                 try:
-                    reserve(db, agent, sid, request_id, digest, cursor, queued=_dequeue)
+                    reserve(db, agent, sid, request_id, digest, cursor, queued=_dequeue, sender=_sender)
                 except ValueError as exc:
                     if str(exc) == "request_or_session_busy" and can_queue:
                         if _dequeue:
                             # The previous turn recovered while this worker waited for idle.
                             raise ValueError("busy") from None
-                        return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable)
+                        return enqueue(db, agent, sid, request_id, digest, message, model, effort, steerable, _sender)
                     raise
             try:
                 if settings and not old:

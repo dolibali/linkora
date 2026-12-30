@@ -54,7 +54,7 @@ From 0.9.0 onward, run `git pull --ff-only` in the registered checkout. The next
 
 **Automatic reconnection in 0.11.0.** Each new connection keeps a small local relay between the client and the shared service. If the service exits, the relay reconnects on demand without restarting either app. The worker exits after 60 idle seconds and the service exits a few seconds after the last client disconnects. No heartbeat or configuration change is needed.
 
-A lost response can leave delivery uncertain. Linkora can recover interrupted result reads, but never automatically resends a task, an amendment or a session creation. Check the original `request_id` with `get_result`. Existing queue jobs and callback workers run independently.
+A lost response can leave delivery uncertain. Linkora retries interrupted result reads without `notify=true`. It never automatically repeats a send, amendment, session creation or notification registration. Check the original `request_id` with plain `get_result`. Existing queue jobs and callback workers run independently.
 
 Older connections pick up the relay on their next normal MCP reconnect. If the relay itself exits or the client closes its pipes, reconnect Linkora in that client. The shared mode uses the system `/usr/bin/perl` on macOS. If unavailable at startup, Linkora runs in single-connection mode.
 
@@ -67,13 +67,19 @@ Older connections pick up the relay on their next normal MCP reconnect. If the r
 | `list_sessions` | Find a session by title or UUID. Claude targets support explicit `wake=true`. |
 | `create_session` | Start a session and send the first task. Optionally choose a model, effort, workspace, worktree and base branch. Codex requires an absolute `cwd`. |
 | `send_message` | Send a task by `sid`, amend it with `follow_up_to`, or answer a choice by `question_id`. |
-| `get_result` | Retrieve the reply using the original `request_id`. Supports waiting and pagination. |
+| `get_result` | Read, wait, page or enable one completion notice using the original `request_id`. |
 
-**Need the reply this turn?** Set `wait=120` for up to 120 seconds. If still pending or queued, call `get_result` with the same `request_id` and `wait=120`. Notifications are off by default.
+**Need the reply this turn?** Use `wait=120` for up to 120 seconds. Notifications are off by default.
 
 While `status=running`, a receipt can include `activity` and `last_active_seconds` for the matched turn. A finished tool is one step. Wait for `status=done` for the answer. Missing activity alone does not indicate a stall.
 
-**Working in the background?** Set `notify=true`. On `notification=watching`, finish other work and end your turn. Sleeping or polling keeps the caller busy and delays the notice. If you need the result sooner, use the same `get_result` call. A final read by the caller before dispatch skips the notice. Notifications require caller metadata and may start another model turn.
+**Long task or still queued?** Set `notify=true` when sending or later with `get_result`. In either direction, use the original caller, target and request ID. For example, after sending a review to Claude Manager, call
+
+```json
+{"name":"get_result","arguments":{"target":"claude_manager","request_id":"review_001","notify":true}}
+```
+
+This checks for a ready result first. If `notification=watching`, finish other work and end your turn. The notice arrives when the caller is idle and may start another model turn. Repeated requests share one notice. Reading the final result before dispatch suppresses it. If the original caller cannot be verified, including on older tasks without sender metadata, use plain `get_result`. Never resend the task to enable a notice.
 
 **Answering a technical question.** In either direction, a reply can include `question_id`, `question`, `options` and `blocking`. Call `send_message` on the same target with `question_id` and the exact option label as `answer`. Leave approvals, secrets and sensitive decisions to the user.
 

@@ -20,7 +20,7 @@ def peers(allowed):
 
 def instructions(allowed):
     return ("Prefer these tools to contact another agent app (" + ", ".join(peers(allowed))
-            + "). Ask if ambiguous. Prefer notify=true for long tasks or wait=120 this turn.")
+            + "). Ask if ambiguous. Use notify=true for long tasks, wait=120 for short ones.")
 
 
 @lru_cache(maxsize=16)
@@ -46,8 +46,8 @@ def tools(allowed):
     if any(a.can_wake for a in adapters):
         opts["wake"] = BOOL
     add("list_sessions", "Find sessions by title or UUID.", opts)
-    send = {**SEND, "notify": {**BOOL, "default": False, "description":
-            "One notice when idle. End your turn. Default wait=0."}}
+    notice = {**BOOL, "default": False, "description": "One notice when idle. Default wait=0."}
+    send = {**SEND, "notify": notice}
     outgoing = ""
     if code := language.current():
         lang = language.LANGUAGES[code][0]
@@ -67,11 +67,12 @@ def tools(allowed):
     add("send_message", outgoing + "Message another agent with sid + message (queues if busy). Amend via follow_up_to. "
         "Use question_id + exact answer for technical choices. No approvals or refused tasks.",
         {"sid": STR, **send, **owner, "follow_up_to": follow, "question_id": STR, "answer": STR})
-    read = {"request_id": RID, **PAGE, "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
+    read = {"request_id": RID, **PAGE, "notify": notice,
+            "offset": {"type": "integer", "minimum": 0, "maximum": 10000000}}
     if any(a.can_wake for a in adapters):
         read["sid"] = {**STR, "description": "Recover an exact draft sent manually."}
-    add("get_result", "Read on notice or wait=120. Activity is progress only. Page via offset=next_offset. Stop on final or retryable=false.",
-        read, ("request_id",), read=True)
+    add("get_result", "Read or subscribe (notify=true) by original ID. Activity is progress. offset=next_offset. Stop on final or retryable=false.",
+        read, ("request_id",))
     return entries
 
 
@@ -143,14 +144,20 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
         raise ValueError("missing_arguments")
     if "follow_up_to" in opts and (notify or "model" in opts or "effort" in opts or "steerable" in opts):
         raise ValueError("follow_up_inherits_settings_and_callback. Omit model, effort, steerable and notify.")
-    if notify:
+    if notify and name != "get_result":
         from core.completion import check_origin, start_detached, watch
         origin = check_origin(agent, origin, name, opts.get("request_id"), caller)
         opts.setdefault("wait", 0)
+    elif name in ("send_message", "create_session") and "follow_up_to" not in opts and origin:
+        from core.completion import sender
+        opts["_sender"] = sender(agent, origin, name, opts.get("request_id"), caller)
     # Claude matches the original tool arguments before we supply a missing ID.
     if generated_id and name == "send_message" and not answering:
         opts.setdefault("request_id", generated_id)
-    if answering:
+    if name == "get_result" and (origin or notify):
+        from core.completion import read_result
+        result = read_result(agent, opts, origin or {}, caller, subscribe=notify)
+    elif answering:
         from core.questions import respond
         result = respond(agent, **opts, notify=notify)
         if notify:
@@ -160,11 +167,9 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
             result = start_detached(agent, origin, opts)
         else:
             result = watch(origin, deliver(agent, name, opts))
-    elif name == "get_result" and origin:
-        from core.completion import read_result
-        result = read_result(agent, opts, origin, caller)
     else:
         result = deliver(agent, name, opts)
+    can_notify = result.pop("_can_notify", False) or (opts.get("_sender") and not result.get("replayed"))
     if result.get("delivery") == "native_queue" or result.get("retryable") is False:
         return result
     status = result.get("status")
@@ -179,13 +184,14 @@ def dispatch(allowed, agent, name, args, *, origin=None, caller=None, generated_
             return result
         if notice == "watching":
             # The caller stays busy during sleep, so its own notice cannot arrive.
-            result["action"] = ("End your turn for one idle notice. No polling or sleeping. "
-                                "Need it now? get_result(wait=120).")
+            result["action"] = "End your turn for one notice. No polling. Need it now? get_result(wait=120)."
         elif notice == "sending":
             result["action"] = "Notice in flight. No polling or sleeping."
         elif notice in ("queued", "delivered", "unconfirmed", "expired", "failed"):
             result["action"] = "No new notice. Use get_result(wait=120) with the same ID. Do not resend."
             return result
+        elif can_notify and not notice and not result.get("follow_up_id"):
+            result["action"] = "Use get_result(notify=true) on this ID for one idle notice."
         else:
             result.setdefault("action", "Wait via get_result(wait=120) on this ID.")
         if status == "queued":

@@ -106,12 +106,24 @@ Codex 和 Claude 都能接收对方的技术选择题。发送时直接等到结
 
 两个方向都默认关闭回调。根据发起方是否需要在本轮拿到结果选择等待方式。
 
-- **本轮继续**　在 `send_message` 或 `create_session` 中传 `wait=120`。若返回 `pending`、`running` 或 `queued`，沿用原目标和请求号调用 `get_result(wait=120)`。这是等待上限，结果就绪即返回。
+- **本轮继续**　在 `send_message`、`create_session` 或 `get_result` 中传 `wait=120`。这是等待上限，结果就绪即返回。
 - **后台执行**　传 `notify=true`。适合能先做别的工作或结束本轮的任务。两端都等发起会话空闲才通知，调用 `sleep` 会让会话一直忙碌。若中途需要在本轮拿到结果，直接按原号调用 `get_result(wait=120)`，无需重发或插话。
 
 ```json
 {"name":"send_message","arguments":{"target":"claude_manager","sid":"<Manager 会话 UUID>","request_id":"review_001","message":"检查改动并在这里回复。","notify":true}}
 ```
+
+**改为后台等待**　从 0.15.0 起，发送时没开回调，之后仍是 `pending`、`running` 或 `queued`，可在原发起会话中给 `get_result` 加 `notify=true`。以下两个方向各举一例，选用对应的原目标和请求号。
+
+```json
+{"name":"get_result","arguments":{"target":"claude_manager","request_id":"review_001","notify":true}}
+```
+
+```json
+{"name":"get_result","arguments":{"target":"codex","request_id":"build_002","notify":true}}
+```
+
+补开只读原任务并登记通知，不再提交正文。插话用父请求号，独立排队任务各用自己的请求号。重复申请不会重置时限或新增通知。省略 `notify` 或传 `false` 不会取消已有通知。
 
 1. 开启后默认 `wait=0`。收到 `notification=watching` 后，做完其他工作就结束本轮，无需轮询。若已同步返回最终结果，不再唤醒。
 2. 接收方在自己的会话中正常回复即可。Linkora 等发起会话空闲后再发送一条短消息，如「Claude 已完成 review_001。」或「Codex 执行失败 review_001。」通知不转发正文，可能消耗发起方一次模型轮次。
@@ -119,7 +131,9 @@ Codex 和 Claude 都能接收对方的技术选择题。发送时直接等到结
 
 发起会话正在用 `get_result` 等待时，先让这次读取返回。若已核实的原会话在投递前读到最终结果或失败，通知会标为 `consumed`。查询进度、其他会话的读取、内部队列检查和回调进程的读取都不会取消提醒。已进入发送阶段或客户端队列的通知无法撤回。
 
-**如何选回原会话**　只用本次 MCP 调用的上下文。Codex 提供 `_meta.threadId`。两种 Claude 使用 `claudecode/sessionId` 或 `claudecode/toolUseId`，收到工具调用 ID 时只在忙碌的 Desktop 会话中核对未结束的同一次调用，最多读每份候选记录末尾 64 KiB。无法唯一确认来源时拒绝发送。不能在工具参数里另填回调地址。旧会话若看不到 `notify`，请重连 MCP。
+**如何选回原会话**　首次发送时从 MCP 上下文记录发起端和会话标识，补开时重新核对。Codex 提供 `_meta.threadId`。两种 Claude 使用 `claudecode/sessionId`。若只有 `claudecode/toolUseId`，Linkora 在忙碌的 Desktop 会话中匹配未结束的工具调用，每份候选记录最多读末尾 64 KiB。不能在参数中指定回调地址。首次发送未开回调时，即使来源无法确认，也不影响正常投递。
+
+若返回 `notify_origin_unknown`（包括缺少来源的旧请求）或 `notify_origin_mismatch`，本次没有登记通知。可用原号普通查询，勿重发任务。已有回调仍归原发起会话。客户端若缓存旧参数，可刷新工具列表或重连 MCP。
 
 **开销和限制**　每个异步任务只启动一个临时等待进程。Claude 使用文件事件，Codex 续聊使用退避查询，新建 Codex 会话由同一进程持有首轮连接。等待任务结果和发起会话空闲共用一小时期限。Codex 退避检查最近一轮，Claude 在本地等待并核验同一进程，均不调用模型查询进度。后台读取若提前返回进行中状态，重试间隔逐步延长至最多 10 秒。无常驻轮询。会话退出、磁盘断开、电脑重启或投递不明时不自动重发。
 
@@ -251,7 +265,7 @@ ticket=$(uuidgen)
 - **切换**　运行代码按内容缓存在 `.state/runtime/`。新进程检查 Python 语法、关键导入、界面源码和工具清单，通过后才接收新调用。旧调用、首轮会话、已排队消息和自动回调沿用原副本。各版本共用请求记录与桌面锁，后续启动工作进程时清理闲置副本。运行中请保留 `.state/`，数据结构变更须兼容仍在执行的旧任务。
 - **失败处理**　新版本启动检查失败时，已有连接继续使用上一版，在下一次工具回执附上 `update_warning`。修复后重新更新或触发检查。启动检查无法识别所有业务错误。若工作进程在调用中退出，允许恢复的查询自动重试一次。投递状态为 `unknown` 时请按原请求号回读，避免重复发送。
 - **双向自动重连**　从 0.11.0 起，已有连接在下一次自然重连 MCP 时启用代理。共享服务意外退出后，正在等待的调用触发恢复，空闲连接等到下一次请求才重连。服务持续不可用时，有限次尝试后向当前调用返回错误，保留客户端管道供下次再试。
-- **恢复范围**　自动恢复 `get_result`、`list_agents` 和未要求唤醒的 `list_sessions`。新建会话、发送、插话、唤醒和模型菜单操作都不会自动重放。收到 `connection_interrupted` 且带有 `request_id` 时，用 `get_result` 读取原请求。无法确认投递时，不要换号重发。重连不会新建回调或重新入队，已经启动的排队与回调进程继续独立运行。
+- **恢复范围**　自动恢复普通 `get_result`、`list_agents` 和未要求唤醒的 `list_sessions`。补开回调、新建会话、发送、插话、唤醒和模型菜单操作都不会自动重放。收到 `connection_interrupted` 且带有 `request_id` 时，用不带 `notify` 的 `get_result` 读取原请求。无法确认投递时，不要换号重发。已启动的排队与回调进程继续独立运行。
 - **重连边界**　若代理进程被终止或客户端主动关闭管道，需要由客户端重新连接。
 - **工具清单**　工具清单变化时发送 `notifications/tools/list_changed`。若客户端仍缓存旧参数，或更改了启动器、连接协议、注册参数、环境变量或 Python 路径，需重连对应的 MCP 服务。
 

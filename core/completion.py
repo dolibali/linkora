@@ -12,7 +12,7 @@ from uuid import UUID
 from adapters.registry import ADAPTERS, from_ledger, ledger, resolve_caller, worker_env
 from core import language
 from core.paths import CODE, LEASE
-from core.store import database
+from core.store import database, notification
 from core.bridge import background_read, request
 
 
@@ -27,6 +27,25 @@ def check_origin(agent, meta, name, request_id, caller=None):
     if not isinstance(sid, str) or str(UUID(sid)) != sid:
         raise ValueError("invalid_notification_origin")
     return f"{source}:{sid}"
+
+
+def sender(agent, meta, name, request_id, caller):
+    """Remember the transport identity at creation, without subscribing or waking a client."""
+    if not meta:
+        return None
+    try:
+        source = resolve_caller(meta, caller)
+        if source == agent:
+            return None
+        sid = meta.get("threadId" if source == "codex" else "claudecode/sessionId")
+        if sid is None and "claudecode/toolUseId" in meta:
+            # A tool-only Claude caller can only be resolved while this call is open.
+            return check_origin(agent, meta, "track:" + name, request_id, caller)
+        if isinstance(sid, str) and str(UUID(sid)) == sid:
+            return f"{source}:{sid}"
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        pass  # Missing provenance disables late notices, never normal messaging.
+    return None
 
 
 def launch(*args, pipe=False):
@@ -86,7 +105,7 @@ def start_worker():
         worker(rid)
 
 
-def watch(origin, result, *, inline=False):
+def watch(origin, result, *, inline=False, late=False):
     if result.get("replayed") or (result.get("status") not in ("pending", "running", "queued")
                                   and result.get("reason") != "awaiting_new_session"):
         return result
@@ -95,8 +114,17 @@ def watch(origin, result, *, inline=False):
     try:
         with closing(database()) as db:
             mark_question_read(db, result, origin)
-            inserted = db.execute("INSERT OR IGNORE INTO notifications VALUES(?,?,'watching',unixepoch()+3600)",
-                                  (rid, origin)).rowcount
+            if late:
+                # A concurrent reader may already have finished or abandoned this task.
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO notifications SELECT id,sender,'watching',unixepoch()+3600 "
+                    "FROM tickets WHERE id=? AND sender=? AND state IN ('pending','running','queued','unknown')",
+                    (rid, origin)).rowcount
+                if not inserted and not db.execute("SELECT 1 FROM notifications WHERE id=?", (rid,)).fetchone():
+                    return None  # Read the new state instead of registering a stale notice.
+            else:
+                inserted = db.execute("INSERT OR IGNORE INTO notifications VALUES(?,?,'watching',unixepoch()+3600)",
+                                      (rid, origin)).rowcount
             if inserted and not inline:
                 try:
                     launch(rid)
@@ -119,19 +147,37 @@ def resume(db, rid):
             db.execute("UPDATE notifications SET state='failed' WHERE id=? AND state='watching'", (rid,))
 
 
-def read_result(agent, opts, meta, caller):
+def read_result(agent, opts, meta, caller, *, subscribe=False):
     """Only an explicit read by the originating MCP session can consume a notice."""
     rid = opts["request_id"]
     with closing(database()) as db:
         # No lock is held during I/O. One short lease per overlapping MCP
         # reader keeps an in-flight long read ahead of the background watcher.
-        row = db.execute("SELECT origin FROM notifications JOIN tickets USING(id) WHERE id=? "
-                         "AND agent=? AND notifications.state IN ('watching','failed')",
+        row = db.execute("SELECT t.sender,t.state,n.origin,n.state AS notice FROM tickets t "
+                         "LEFT JOIN notifications n USING(id) WHERE id=? AND t.agent=?",
                          (rid, ledger(agent))).fetchone()
-        if not row:
+        owner = (row["origin"] or row["sender"]) if row else None
+        if subscribe:
+            if not row:
+                raise ValueError("unknown_request")
+            if row["state"] in ("steering", "follow_up"):
+                raise ValueError("use_original_request_id")
+            if not owner:
+                raise ValueError("notify_origin_unknown")
+            try:
+                verified = check_origin(agent, meta, "get_result", rid, caller)
+            except (OSError, RuntimeError, KeyError, subprocess.SubprocessError):
+                raise ValueError("notify_origin_unknown") from None
+            if verified != (owner if ":" in owner else "codex:" + owner):
+                raise ValueError("notify_origin_mismatch")
+            opts.setdefault("wait", 0)
+        if not owner or row["notice"] not in (None, "watching", "failed"):
             return request(agent, **opts)
-        verify_tool = "claudecode/toolUseId" in meta
-        if not verify_tool and not matches_origin(row["origin"], meta, caller, rid):
+        # A long foreground read can start before another call enables notifications.
+        if not subscribe and not row["notice"] and row["state"] not in ("pending", "running", "queued", "unknown"):
+            return request(agent, **opts)
+        verify_tool = not subscribe and "claudecode/toolUseId" in meta
+        if not subscribe and not verify_tool and not matches_origin(owner, meta, caller, rid):
             return request(agent, **opts)
         db.execute("DELETE FROM notification_reads WHERE expires<=unixepoch()")
         lease = db.execute("INSERT INTO notification_reads(id,expires) VALUES(?,unixepoch()+?)",
@@ -140,13 +186,25 @@ def read_result(agent, opts, meta, caller):
             data = request(agent, **opts)
             status = data["status"]
             final = status == "failed" or status == "done" and "text" in data
-            if (final or data.get("blocking")) and (not verify_tool or matches_origin(row["origin"], meta, caller, rid)):
+            if subscribe and not row["notice"] and data.get("retryable") is not False:
+                data = watch(owner, data, late=True)
+                if data is None:
+                    return request(agent, **{**opts, "wait": 0})
+            if final or data.get("blocking"):
+                # A plain read usually has no watcher. Avoid probing the Claude
+                # caller unless someone subscribed before this read finished.
+                if not (row["notice"] or data.get("notification") or notification(db, rid)):
+                    return data
+                if verify_tool and not matches_origin(owner, meta, caller, rid):
+                    return data
                 if not final:
-                    mark_question_read(db, data, row["origin"])
+                    mark_question_read(db, data, owner)
                     return data
                 if db.execute("UPDATE notifications SET state='consumed' WHERE id=? AND state='watching' "
                               "AND EXISTS(SELECT 1 FROM tickets WHERE id=? AND state=?)", (rid, rid, status)).rowcount:
                     data["notification"] = "consumed"
+            elif not subscribe and row["sender"] and not row["notice"]:
+                data["_can_notify"] = True
             return data
         finally:
             db.execute("DELETE FROM notification_reads WHERE token=? AND id=?", (lease, rid))

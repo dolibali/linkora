@@ -189,6 +189,9 @@ def owns_call(path, sid, tool_id, tool, rid):
     with path.open("rb") as stream:
         stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
         tail = stream.read(65536)
+    tracking = tool in ("track:send_message", "track:create_session")
+    if tracking:
+        tool = tool.removeprefix("track:")
     token = tool_id.encode()
     for line in reversed(tail.splitlines()):
         if token not in line:
@@ -208,7 +211,8 @@ def owns_call(path, sid, tool_id, tool, rid):
             if item.get("type") == "tool_use" and item.get("id") == tool_id:
                 args = item.get("input", {})
                 return (row.get("type") == "assistant" and item.get("name") == "mcp__linkora__" + tool
-                        and args.get("request_id") == rid and (tool == "get_result" or args.get("notify") is True))
+                        and args.get("request_id") == rid
+                        and (tracking or tool == "get_result" or args.get("notify") is True))
     return False
 
 

@@ -1,6 +1,7 @@
 """Offline return-to-caller and permission probes. No desktop actions."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import sqlite3
 import threading
 from pathlib import Path
 import tempfile
@@ -46,7 +47,7 @@ class CompletionTests(unittest.TestCase):
             self.assertIn("notify=true", instructions(agent))
             self.assertIn("wait=120", instructions(agent))
             catalog = {t["name"]: t for t in tools(agent)}
-            for name in ("send_message", "create_session"):
+            for name in ("send_message", "create_session", "get_result"):
                 field = catalog[name]["inputSchema"]["properties"]["notify"]
                 self.assertFalse(field["default"])
                 self.assertIn("idle", field["description"])
@@ -129,7 +130,7 @@ class CompletionTests(unittest.TestCase):
             dispatch(("codex", self.target), "codex", "send_message", dict(self.args, target="codex"), origin={"threadId": self.caller})
         for target in ("codex", "claude_manager"):
             self.assertEqual([t["name"] for t in tools(target) if "notify" in t["inputSchema"]["properties"]],
-                             ["create_session", "send_message"])
+                             ["create_session", "send_message", "get_result"])
         self.send.assert_not_called()
         self.launch.assert_not_called()
 
@@ -160,6 +161,234 @@ class CompletionTests(unittest.TestCase):
     def read(self, **opts):
         return dispatch(self.target, self.target, "get_result", dict(request_id="return01", **opts),
                         origin={"threadId": self.caller})
+
+    def send_plain(self):
+        return dispatch(self.target, self.target, "send_message", dict(self.args, notify=False),
+                        origin={"threadId": self.caller})
+
+    def test_late_notice_no_resend_one_worker_one_idle_delivery(self):
+        self.assertIn("get_result(notify=true)", self.send_plain()["action"])
+        self.assertIn("get_result(notify=true)", self.read(wait=0)["action"])
+        self.launch.assert_not_called()
+        gate = threading.Barrier(2, timeout=4)
+        def read(*args, **opts):
+            reply = bridge.request(*args, **opts)
+            gate.wait()
+            return reply
+        with patch.object(completion, "request", side_effect=read), ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: self.read(notify=True), range(2)))
+        self.assertEqual([r["notification"] for r in results], ["watching"] * 2)
+        self.assertEqual(self.send.call_args.args[-1], 0)
+        self.assertEqual(self.read(notify=False, wait=0)["notification"], "watching")
+        self.send.return_value = {"status":"done", "text":"result"}
+        self.codex.exchange.return_value = {"turn":"new"}
+        completion.worker("return01")
+        self.assertEqual(self.read(notify=True)["notification"], "delivered")
+        completion.worker("return01")
+        self.codex.exchange.assert_called_once()
+        self.launch.assert_called_once_with("return01")
+        self.assertEqual([c.args[3] for c in self.send.call_args_list if c.args[3]], ["test"])
+
+    def test_late_notice_is_bound_to_the_initial_send_not_a_replay(self):
+        self.send.side_effect = lambda *a: {"status":"pending"}
+        self.send_plain()
+        other = {"threadId":str(uuid4())}
+        replay = dispatch(self.target, self.target, "send_message", dict(self.args, notify=False), origin=other)
+        self.assertTrue(replay["replayed"])
+        for meta in (other, {}, {"threadId":self.caller, "claudecode/sessionId":self.caller}):
+            with self.assertRaisesRegex(ValueError, "notify_origin_mismatch|notify_requires_unique_caller"):
+                dispatch(self.target, self.target, "get_result", dict(request_id="return01", notify=True), origin=meta)
+        with self.assertRaisesRegex(ValueError, "unknown_request"):
+            dispatch("codex", "codex", "get_result", dict(request_id="return01", notify=True), origin=other)
+        with self.assertRaisesRegex(ValueError, "session_mismatch"):
+            self.read(notify=True, sid=str(uuid4()))
+        self.launch.assert_not_called()
+        self.assertEqual(self.read(notify=True)["notification"], "watching")
+        self.launch.assert_called_once()
+
+    def test_late_notice_after_final_returns_page_without_wake(self):
+        self.send_plain()
+        self.send.side_effect = lambda *a: {"status":"done", "text":"answer"}
+        data = self.read(notify=True, wait=10, limit=2)
+        self.assertEqual((data["text"], data["next_offset"]), ("an", 2))
+        self.assertNotIn("notification", data)
+        self.assertEqual(self.read(notify=True, offset=2)["text"], "swer")
+        self.launch.assert_not_called()
+
+    def test_finish_between_late_read_and_registration(self):
+        self.send_plain()
+        def finish(*a, **kw):
+            data = bridge.request(*a, **kw)
+            self.send.return_value = {"status":"done", "text":"won"}
+            bridge.request(self.target, request_id="return01", wait=0)
+            return data
+        with patch.object(completion, "request", side_effect=finish):
+            self.assertEqual(self.read(notify=True)["text"], "won")
+        self.launch.assert_not_called()
+
+    def test_late_watcher_yields_to_earlier_long_read(self):
+        self.send_plain()
+        entered, release = threading.Event(), threading.Event()
+        def exchange(*a):
+            if not a[-1]:
+                return {"status":"pending"}
+            entered.set()
+            self.assertTrue(release.wait(4))
+            return {"status":"done","text":"ok"}
+        self.send.side_effect = exchange
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(self.read, wait=120)
+            self.assertTrue(entered.wait(4))
+            self.assertEqual(self.read(notify=True)["notification"], "watching")
+            release.set()
+            self.assertEqual(waiting.result(4)["notification"], "consumed")
+        self.assertEqual(self.read(notify=True)["notification"], "consumed")
+        completion.worker("return01")
+        self.codex.exchange.assert_not_called()
+        self.launch.assert_called_once()
+
+    def test_late_notice_on_queued_work_preserves_fifo_and_origin(self):
+        from core.outbox import run_queued
+        self.send_plain()
+        args = dict(self.args, request_id="second1", message="second", notify=False)
+        meta = {"threadId": self.caller}
+        queued = dispatch(self.target, self.target, "send_message", args, origin=meta)
+        self.assertEqual(queued["status"], "queued")
+        self.assertIn("notify=true", queued["action"])
+        for _ in range(2):
+            data = dispatch(self.target, self.target, "get_result", dict(request_id="second1", notify=True), origin=meta)
+            self.assertEqual((data["status"], data["notification"]), ("queued", "watching"))
+        self.send.side_effect = lambda *a: {"status":"pending"} if a[3] else {"status":"done", "text":"ok"}
+        self.read(wait=0)
+        for _ in range(2):
+            run_queued(self.target,"second1","second",None,None,None)
+            completion.worker("second1")
+        self.assertEqual([c.args[3] for c in self.send.call_args_list if c.args[3]], ["test", "second"])
+        self.assertEqual([c.args[0] for c in self.launch.call_args_list], ["--queued", "second1"])
+        self.codex.exchange.assert_called_once()
+
+    def test_new_session_and_followup_share_one_late_notice(self):
+        def start(ticket, *args):
+            ticket.arm(sid=self.args["sid"], cursor=[1, 2, 3])
+            return {"status":"pending","sid":self.args["sid"]}
+        with patch.object(ClaudeManager, "start", side_effect=start) as create:
+            dispatch(self.target, self.target, "create_session", dict(message="new", request_id="return01"),
+                     origin={"threadId":self.caller})
+        create.assert_called_once()
+        self.send.side_effect = lambda *a: {"status":"running"}
+        self.assertEqual(self.read(notify=True)["notification"], "watching")
+        self.assertEqual(self.read(notify=True)["notification"], "watching")
+        self.launch.assert_called_once()
+        with patch.object(ClaudeManager, "steer",return_value={"status":"accepted","delivery":"accepted"}):
+            result = invoke(self.target, "send_message", dict(request_id="amend001", follow_up_to="return01",
+                                                              sid=self.args["sid"], message="add"))
+        self.assertEqual(result["request_id"], "return01")
+        with self.assertRaisesRegex(ValueError, "use_original_request_id"):
+            dispatch(self.target,self.target,"get_result",dict(request_id="amend001",notify=True),
+                     origin={"threadId":self.caller})
+        self.launch.assert_called_once()
+
+    def test_late_notice_does_not_rearm_uncertain_or_expired_delivery(self):
+        self.send_plain()
+        self.read(notify=True)
+        for state in ("sending", "queued", "delivered", "unconfirmed", "consumed", "expired", "cancelled"):
+            with closing(store.database()) as db:
+                db.execute("UPDATE notifications SET state=?", (state,))
+            self.assertEqual(self.read(notify=True)["notification"], state)
+        self.launch.assert_called_once()
+
+    def test_late_notice_is_not_a_replayable_read(self):
+        from mcp.server import can_retry, interrupted
+        args = dict(request_id="return01")
+        params = dict(name="get_result",arguments=args)
+        self.assertTrue(can_retry(params))
+        args["notify"] = True
+        self.assertFalse(can_retry(params))
+        data = interrupted(params)
+        self.assertEqual((data["notification"],data["request_id"]), ("unconfirmed","return01"))
+        self.assertNotIn("readOnlyHint", next(t for t in tools(self.target)
+                                              if t["name"] == "get_result").get("annotations", {}))
+
+    def test_late_worker_launch_failure_never_reports_watching_or_resends(self):
+        self.send_plain()
+        self.launch.side_effect = OSError()
+        for _ in range(2):
+            result = self.read(notify=True)
+            self.assertEqual(result["notification"], "failed")
+            self.assertNotIn("End your turn", result["action"])
+        self.launch.assert_called_once()
+        self.assertEqual(sum(bool(c.args[3]) for c in self.send.call_args_list), 1)
+
+    def test_missing_claude_sender_preserves_send_and_plain_read(self):
+        from mcp.worker import call
+        meta = {"claudecode/toolUseId":"toolu_unmatched"}
+        self.codex.exchange.side_effect = [{"status":"pending"}, {"status":"done","text":"reply"}]
+        with patch.object(Codex, "prepare",return_value="prev"), \
+                patch.object(ClaudeManager, "notification_origin",side_effect=ValueError("ambiguous")):
+            result = dispatch("codex","codex","send_message",dict(self.args,notify=False),origin=meta)
+            self.assertNotIn("notify=true", result["action"])
+            data, error = call("codex","claude_manager",dict(name="get_result",_meta=meta,
+                               arguments=dict(request_id="return01",notify=True)))
+            self.assertTrue(error)
+            self.assertEqual((data["error"], data["request_id"]), ("notify_origin_unknown","return01"))
+            self.assertNotIn("delivery", data)
+            self.assertEqual(invoke("codex","get_result",dict(request_id="return01"))["text"], "reply")
+        self.launch.assert_not_called()
+
+    def test_legacy_ticket_migration_does_not_guess_a_sender(self):
+        with closing(sqlite3.connect(store.STATE / "requests.db")) as db:
+            db.execute("CREATE TABLE tickets (id TEXT PRIMARY KEY, agent TEXT, sid TEXT, digest TEXT, "
+                       "cursor TEXT, state TEXT, created INTEGER DEFAULT (unixepoch()))")
+            db.execute("INSERT INTO tickets(id,agent,sid,cursor,state) VALUES('return01','claude',?,'[1,2,3]','pending')",
+                       (self.args["sid"],))
+            db.commit()
+        with ThreadPoolExecutor(3) as pool:
+            self.assertTrue(all(pool.map(lambda _: self.read(wait=0)["status"] == "pending", range(3))))
+        with self.assertRaisesRegex(ValueError, "notify_origin_unknown"):
+            self.read(notify=True)
+        self.launch.assert_not_called()
+
+    def test_native_and_managed_claude_cannot_claim_each_others_notice(self):
+        from adapters.claude.desktop import ClaudeDesktop
+        meta = {"claudecode/sessionId":self.caller}
+        self.codex.exchange.side_effect = lambda *a: {"status":"pending"}
+        with patch.object(Codex,"prepare",return_value="prev"), \
+                patch.object(ClaudeManager,"notification_origin",return_value=self.caller), \
+                patch.object(ClaudeDesktop,"notification_origin",return_value=self.caller):
+            dispatch("codex","codex","send_message",dict(self.args,notify=False),origin=meta,caller="claude_desktop")
+            args = dict(request_id="return01",notify=True)
+            with self.assertRaisesRegex(ValueError, "notify_origin_mismatch"):
+                dispatch("codex","codex","get_result",args,origin=meta,caller="claude_manager")
+            self.launch.assert_not_called()
+            dispatch("codex","codex","get_result",args,origin=meta,caller="claude_desktop")
+            self.launch.assert_called_once_with("return01")
+            with closing(store.database()) as db:
+                self.assertEqual(db.execute("SELECT origin FROM notifications").fetchone()[0],
+                                 "claude_desktop:" + self.caller)
+
+    def test_reverse_late_notice_resolves_tool_only_sender_before_generated_id(self):
+        original = {"claudecode/toolUseId":"toolu_first01"}
+        later = {"claudecode/toolUseId":"toolu_later01"}
+        self.codex.exchange.return_value = {"status":"pending"}
+        with patch.object(Codex,"prepare",return_value="prev"), \
+                patch.object(ClaudeManager,"notification_origin",return_value=self.caller) as resolve, \
+                patch.object(ClaudeManager,"notification_ready",return_value=True), \
+                patch.object(ClaudeManager,"notify",return_value="delivered") as notify:
+            dispatch("codex","codex","send_message",dict(sid=self.args["sid"],message="test"),
+                     origin=original, generated_id="return01")
+            resolve.assert_called_once_with(original, "track:send_message", None)
+            args = dict(request_id="return01", notify=True)
+            resolve.return_value = str(uuid4())
+            with self.assertRaisesRegex(ValueError, "notify_origin_mismatch"):
+                dispatch("codex","codex","get_result",args,origin=later)
+            resolve.return_value = self.caller
+            dispatch("codex","codex","get_result",args,origin=later)
+            resolve.assert_called_with(later, "get_result", "return01")
+            self.codex.exchange.return_value = {"status":"done","text":"reply"}
+            completion.worker("return01")
+            completion.worker("return01")
+            notify.assert_called_once_with(self.caller, "Codex 已完成 return01。")
+        self.assertEqual(sum(c.args[3] is not None for c in self.codex.exchange.call_args_list), 1)
 
     def test_only_the_originating_final_read_consumes_the_notice(self):
         self.send_async()
@@ -467,6 +696,11 @@ class CompletionTests(unittest.TestCase):
                            id=key,input={"request_id":"return01"}))
         self.assertTrue(matches(tool="get_result"))
         self.assertFalse(matches())
+        f.write_text(block("assistant", type="tool_use", name="mcp__linkora__send_message",
+                           id=key,input={"message":"short"}))
+        self.assertTrue(matches(tool="track:send_message", rid=None))
+        self.assertFalse(matches(tool="send_message", rid=None))
+        self.assertFalse(matches(tool="track:create_session", rid=None))
 
     def test_only_unique_open_call_can_resolve_a_busy_sender(self):
         row = dict(sessionId=self.caller, status="busy", messagingSocketPath="peer", peerProtocol=1)

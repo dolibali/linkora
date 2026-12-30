@@ -53,7 +53,7 @@ def complete(rid, sid, turn, status, *, finished=None):
 
 
 def create_session(agent, *, request_id, message, cwd=None, worktree=False, base_branch=None,
-                   model=None, effort=None, finished=None, _language=None):
+                   model=None, effort=None, finished=None, _language=None, _sender=None):
     cls = ADAPTERS[agent]
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,48}", request_id):
         raise ValueError("invalid_request_id")
@@ -67,8 +67,8 @@ def create_session(agent, *, request_id, message, cwd=None, worktree=False, base
         [message, cwd, worktree, base_branch, model, effort]).encode()).hexdigest()
     meta = {"request_id": request_id}
     with closing(database()) as db:
-        cur = db.execute("INSERT INTO tickets(id,agent,digest,state) VALUES(?,?,?,'starting') "
-                         "ON CONFLICT(id) DO NOTHING", (request_id, ledger(agent), language.tagged(digest, code)))
+        cur = db.execute("INSERT INTO tickets(id,agent,digest,state,sender) VALUES(?,?,?,'starting',?) "
+                         "ON CONFLICT(id) DO NOTHING", (request_id, ledger(agent), language.tagged(digest, code), _sender))
         if not cur.rowcount:
             old = db.execute("SELECT * FROM tickets WHERE id=?", (request_id,)).fetchone()
             if old["agent"] != ledger(agent) or old["digest"] != language.tagged(digest, language.saved(old)):

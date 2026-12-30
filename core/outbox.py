@@ -34,15 +34,15 @@ def wait_for_slot(db, row, wait):
     return row, max(0, round(end - time.monotonic()))
 
 
-def enqueue(db, agent, sid, rid, digest, message, model, effort, steerable):
+def enqueue(db, agent, sid, rid, digest, message, model, effort, steerable, sender=None):
     from core.completion import launch
     key = ledger(agent)
     expire(db, key, sid)
     try:
         inserted = db.execute(
-            "INSERT INTO tickets(id,agent,sid,digest,state) SELECT ?,?,?,?,'queued' WHERE "
+            "INSERT INTO tickets(id,agent,sid,digest,state,sender) SELECT ?,?,?,?,'queued',? WHERE "
             "(SELECT count(*) FROM tickets WHERE agent=? AND sid=? AND state='queued') < 8",
-            (rid, key, sid, digest, key, sid)).rowcount
+            (rid, key, sid, digest, sender, key, sid)).rowcount
     except sqlite3.IntegrityError:
         raise ValueError("request_conflict") from None
     if not inserted:

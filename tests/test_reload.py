@@ -410,7 +410,7 @@ def notify(self, sid, notice):
     return 'delivered'
 
 def origin(meta, name, request_id):
-    assert request_id is None or request_id.startswith('second')
+    assert name == "get_result" or request_id is None or request_id.startswith('second')
     return next(iter(meta.values()))
 
 def stub(cls):
@@ -425,6 +425,47 @@ def stub(cls):
         for module, cls in (("claude/sandboxes/manager", "ClaudeManager"), ("codex/desktop", "Codex")):
             self.append("adapters/" + module + "/__init__.py", "from core.fixture import stub\nstub(" + cls + ")")
         self.install(2)
+
+    def test_both_callers_add_notices_after_reload_and_queue_without_replaying(self):
+        self.install_peers()
+        (self.root / "show-progress").touch()
+        for i, target in enumerate(("claude_manager", "codex")):
+            for marker in ("reading", "release"):
+                (self.root / marker).unlink(missing_ok=True)
+            origin = "threadId" if target == "claude_manager" else "claudecode/sessionId"
+            opts = dict(target=target, meta={origin: str(uuid4())})
+            sid = str(uuid4())
+            ids = []
+            for number, status in enumerate(("pending", "queued")):
+                self.send(number, name="send_message", sid=sid, message="work" + str(number), wait=0, **opts)
+                task = self.result(number)
+                self.assertEqual(task["status"], status)
+                self.assertNotIn("notification", task)
+                self.assertIn("get_result(notify=true)", task["action"])
+                ids.append(task["request_id"])
+            self.install(3 + i)
+            for rid in ids:
+                for _ in range(2):
+                    self.send(3, name="get_result", request_id=rid, notify=True, **opts)
+                    self.assertEqual(self.result(3)["notification"], "watching")
+            self.wait_for((self.root / "reading").exists)
+            self.send(4, name="send_message", sid=sid, message="supplement",
+                      follow_up_to=ids[0], request_id=f"supplement{i}", **opts)
+            self.assertEqual(self.result(4)["request_id"], ids[0])
+            self.disconnect()
+            (self.root / "release").touch()
+            with closing(sqlite3.connect(self.root / ".state/requests.db")) as db:
+                self.wait_for(lambda: db.execute(
+                    "SELECT count(*) FROM notifications WHERE state='delivered' AND id IN (?,?)",
+                    ids).fetchone()[0] == 2)
+            for rid in ids:
+                self.send(5, name="get_result", request_id=rid, notify=True, wait=1, limit=1, **opts)
+                self.assertEqual(self.result(5)["notification"], "delivered")
+            events = (self.root / "events").read_text().splitlines()
+            self.assertEqual(events.count("send"), 2 * (i + 1))
+            self.assertEqual(events.count("steer"), i + 1)
+            for rid in ids:
+                self.assertEqual(events.count("notice " + rid + "。"), 1)
 
     def test_both_callers_can_switch_to_an_inline_read_before_going_idle(self):
         # A detached watcher can still be starting when its caller consumes

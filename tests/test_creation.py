@@ -53,7 +53,7 @@ class NewSessionTests(unittest.TestCase):
         while time.monotonic() < end:
             with closing(bridge.database()) as db:
                 row = db.execute("SELECT state FROM tickets WHERE id='first0001'").fetchone()
-            if row["state"] not in ("pending", "starting"):
+            if row["state"] not in ("pending", "starting", "running"):
                 return row["state"]
             time.sleep(.01)
         self.fail("worker not finished")
@@ -85,6 +85,37 @@ class NewSessionTests(unittest.TestCase):
         self.assertTrue(invoke("codex", "create_session", self.args)["replayed"])
         self.show.assert_called_once()
         self.assertEqual(sum(c.args[0] == "turn/start" for c in self.rpc.call_args_list), 1)
+
+    def test_codex_first_turn_can_add_a_late_notice_without_starting_again(self):
+        import threading
+        from core import completion
+        from mcp.tools import dispatch
+        origin = str(uuid4())
+        meta = {"claudecode/sessionId":origin}
+        gate = threading.Event()
+        event = self.event.return_value
+        self.event.side_effect = lambda *a, **kw: gate.wait(5) and event
+        with patch.object(ClaudeManager, "notification_origin", return_value=origin), \
+                patch.object(ClaudeManager, "notification_ready", return_value=True), \
+                patch.object(ClaudeManager, "notify", return_value="delivered") as notify, \
+                patch.object(completion, "launch") as launch:
+            try:
+                receipt = dispatch("codex","codex","create_session",self.args,origin=meta)
+                self.assertNotIn("notification", receipt)
+                args = dict(request_id="first0001",notify=True)
+                active = dict(id="t1", status="inProgress",
+                              items=[dict(type="userMessage",content=[{"text":self.prompt}])])
+                with patch.object(Codex, "turns", return_value={"data":[active]}):
+                    current = dispatch("codex","codex","get_result",args,origin=meta)
+                    self.assertEqual((current["status"], current["notification"]), ("running", "watching"))
+            finally:
+                gate.set()
+            self.assertEqual(self.terminal(), "done")
+            completion.worker("first0001")
+            self.assertEqual(dispatch("codex","codex","get_result",args,origin=meta)["text"], "done")
+            launch.assert_called_once_with("first0001")
+            notify.assert_called_once_with(origin, "Codex 已完成 first0001。")
+            self.assertEqual(sum(c.args[0] == "turn/start" for c in self.rpc.call_args_list), 1)
 
     def test_detached_owner_finishes_first_turn_and_delivers_once(self):
         import io
